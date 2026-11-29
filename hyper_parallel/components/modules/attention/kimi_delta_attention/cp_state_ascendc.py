@@ -63,9 +63,11 @@ class _NativeStateExchange:
     by the active direction and drained before that invocation returns.
     """
 
-    def __init__(self, mesh: Any, executor: Any, info: Any, local_length: int, heads: int) -> None:
+    def __init__(self, mesh: Any, executor: Any, info: Any, local_length: int, heads: int,
+                 batch_size: int = 1) -> None:
         """Copy communication metadata and retain only this call's sequence plan."""
         self.executor, self.info, self.heads = executor, info, heads
+        self.batch_size, self.local_length = batch_size, local_length
         self.rank = mesh.get_local_rank()
         self.size = mesh.size()
         self.ranks = tuple(mesh.rank_list)
@@ -115,7 +117,7 @@ class _NativeStateExchange:
         """
         if self.is_rd or self.width == self.size:
             return None, None
-        incoming = reference.new_zeros((1, reference.shape[1], 128, 128), dtype=torch.float32)
+        incoming = reference.new_zeros((self.batch_size, self.heads, 128, 128), dtype=torch.float32)
         peer = self.peer(forward, receiving=True)
         handle = None
         if self.rank == self.owner and peer is not None:
@@ -145,16 +147,18 @@ class _NativeStateExchange:
             count: Number of maps in the relevant AllGather prefix or suffix.
         """
         if self.is_rd:
-            state_shape = (1, self.heads, 128, 128)
-            maps = None if packed is None else packed.reshape(1, self.heads, 128, 256)
+            state_shape = (self.batch_size, self.heads, 128, 128)
+            maps = None if packed is None else packed.reshape(self.batch_size, self.heads, 128, 256)
             result = self.executor.scan_affine(maps, self.plans[not forward], state_shape, reverse=not forward)
             return result, None, None
         if self.width == self.size:
-            maps = self.executor.gather_packed(packed.reshape(1, *packed.shape[-3:]))
-            incoming = maps.new_zeros((maps.shape[1], 128, 128))
+            maps = self.executor.gather_packed(packed.reshape(self.batch_size, self.heads, 128, 256))
+            incoming = maps.new_zeros((self.batch_size, self.heads, 128, 128))
             if count:
-                ops.merge_fwd_bwd_kernel(incoming, maps, count, self.rank, forward=forward)
-            return incoming.unsqueeze(0), None, None
+                # Native merge scans one sample's rank maps; batch is not a head axis.
+                for sample in range(self.batch_size):
+                    ops.merge_fwd_bwd_kernel(incoming[sample], maps[:, sample], count, self.rank, forward=forward)
+            return incoming, None, None
         incoming, recv_handle = reception
         if self.width > 1:
             return self._grouped_exchange(packed, incoming, recv_handle, forward)
@@ -181,8 +185,10 @@ class _NativeStateExchange:
             connected = self.info.continues_next if forward else self.info.continues_previous
             if not connected:
                 packed[..., :128].zero_()
-        maps = packed.new_empty((self.width, *packed.shape[-3:]))
-        dist.all_gather_into_tensor(maps, packed.reshape(1, *packed.shape[-3:]), group=self.executor.intra)
+        packed = packed.reshape(self.batch_size, self.heads, 128, 256)
+        maps = packed.new_empty((self.width * self.batch_size, *packed.shape[1:]))
+        dist.all_gather_into_tensor(maps, packed, group=self.executor.intra)
+        maps = maps.reshape(self.width, *packed.shape)
         send_handle, outgoing, result = None, None, None
         indices = range(self.width) if forward else range(self.width - 1, -1, -1)
         prefix_count = self.local if forward else self.width - self.local - 1
@@ -206,7 +212,7 @@ class _NativeStateExchange:
         state = incoming
         prefix = incoming if prefix_count == 0 else None
         for step, index in enumerate(indices, start=1):
-            state = _NativeStateExchange.apply(maps[index:index + 1], state)
+            state = _NativeStateExchange.apply(maps[index], state)
             if step == prefix_count:
                 prefix = state
         return state, prefix
@@ -220,9 +226,14 @@ def _exchange_native_gradient(ctx, ops, inputs, reception):
     maps = None
     if ctx.exchange.needs_summary(False):
         # Only the stock G/N ABI rounds gk; local dhu/finalize retain FP32.
-        maps = ops.pre_process_bwd_kernel_merged(
+        summary_gate = gk.to(qg.dtype)
+        # The public backward summary accepts one window, even with packed inputs.
+        summaries = [ops.pre_process_bwd_kernel_merged(
             qg, kg, weights, grad, dv_local_head, ctx.scale, 64,
-            gk=gk.to(qg.dtype), cu_seqlens=ctx.head)
+            gk=summary_gate, cu_seqlens=ctx.head[index:index + 2])
+            for index in range(len(ctx.head) - 1)]
+        maps = summaries[0] if len(summaries) == 1 else torch.stack(summaries)
+        del summaries, summary_gate
     terminal, send_handle, outgoing = ctx.exchange.exchange(ops, maps, reception, False, ctx.suffix)
     if ctx.exchange.info is not None:
         terminal = ctx.exchange.info.last_state(terminal)
@@ -262,7 +273,9 @@ class _AscendCKDAState(torch.autograd.Function):
         initial = send_handle = outgoing = head = suffix = None
         if exchange is not None:
             tail, head, prefix, suffix = _native_ag_intervals(
-                exchange.info, query.shape[2], exchange.rank, exchange.size)
+                exchange.info, exchange.local_length, exchange.rank, exchange.size)
+            if exchange.batch_size > 1:
+                tail = head = metadata["cu_seqlens"]
             maps = None
             if exchange.needs_summary(True):
                 maps = ops.pre_process_fwd_kernel_merged(
@@ -312,11 +325,11 @@ def ascendc_state_kda(
     """Run native KDA with P2P, AllGather, grouped AllGather/P2P, or RD.
 
     Args:
-        query: Raw BF16 queries [1,T,H,128].
+        query: Raw BF16 queries [B,T,H,128].
         key: Matching raw keys.
         value: BF16 values with the query shape.
         gate: Raw gate logits with the query shape.
-        beta: Raw beta logits [1,T,H].
+        beta: Raw beta logits [B,T,H].
         a_log: Per-head FP32 decay parameters.
         dt_bias: FP32 gate bias [H,128].
         state_cp: Existing gather/RD executor, or None for ordinary P2P.
@@ -333,14 +346,24 @@ def ascendc_state_kda(
     """
     if query.device.type != "npu" or query.dtype != torch.bfloat16:
         raise ValueError("Native KDA state CP requires BF16 NPU inputs.")
-    if query.ndim != 4 or query.shape[0] != 1 or query.shape[-1] != 128:
-        raise ValueError("Native KDA state CP requires [1,T,H,128] inputs.")
+    if query.ndim != 4 or query.shape[0] < 1 or query.shape[-1] != 128:
+        raise ValueError("Native KDA state CP requires [B,T,H,128] inputs.")
+    if sequence_info is not None and query.shape[0] != 1:
+        raise ValueError("Packed native KDA state CP requires physical batch size one.")
     if any(tensor.shape != query.shape for tensor in (key, value, gate)) or beta.shape != query.shape[:-1]:
-        raise ValueError("Native KDA state CP requires matching Q/K/V/gate heads and beta [1,T,H].")
-    metadata = local_chunk_metadata(None if sequence_info is None else sequence_info.local_offsets, query.shape[1])
+        raise ValueError("Native KDA state CP requires matching Q/K/V/gate heads and beta [B,T,H].")
+    batch, tokens = query.shape[:2]
+    offsets = None if sequence_info is None else sequence_info.local_offsets
+    if batch > 1:
+        offsets = tuple(index * tokens for index in range(batch + 1))
+    metadata = local_chunk_metadata(offsets, batch * tokens)
     scale = query.shape[-1] ** -0.5 if scale is None else float(scale)
-    tokens = tuple(tensor.transpose(1, 2).contiguous() for tensor in (query, key, value))
-    exchange = _NativeStateExchange(cp_mesh, state_cp, sequence_info, query.shape[1], query.shape[2])
-    return _AscendCKDAState.apply(
-        *tokens, gate.contiguous(), beta.contiguous(), a_log.reshape(-1).clone(),
+    # Local packing separates dense samples without changing their CP rank chains.
+    inputs = tuple(tensor.reshape(1, batch * tokens, *tensor.shape[2:])
+                   for tensor in (query, key, value, gate, beta))
+    exchange = _NativeStateExchange(cp_mesh, state_cp, sequence_info, tokens, query.shape[2], batch)
+    output = _AscendCKDAState.apply(
+        *(tensor.transpose(1, 2).contiguous() for tensor in inputs[:3]),
+        inputs[3].contiguous(), inputs[4].contiguous(), a_log.reshape(-1).clone(),
         dt_bias.reshape(-1, query.shape[-1]).clone(), scale, lower_bound, metadata, exchange)
+    return output.reshape_as(value)

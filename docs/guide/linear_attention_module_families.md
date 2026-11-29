@@ -76,6 +76,13 @@ KDA 中显式的整数 `ulysses_degree=P` 则保留状态 CP 入口的调度：�
 省略卷积选项时，为兼容原调度：普通成员和纯 Ulysses 跟随 `backend`；KDA 状态/混合入口的
 Triton/eager 默认 eager 卷积，Ascend C 默认 Ascend C 卷积；GDN P2P 默认 eager 卷积。
 
+Ascend C KDA 的 dense 状态 CP 支持 `[B,T,H,128]`。状态 core 在 Prepare 前将本地 token
+打包为 `[1,B*T,H,128]`，通过 `cu_seqlens=[0,T,...,B*T]` 分隔样本；head 维不与 batch 合并。
+P2P、AG、分组 AG 和 RD 的通信状态仍为 `[B,H,128,128]`，各样本独立沿原 CP rank 链递推。
+AG 一次收集后逐样本合并，公开 G/N 接口逐样本指定窗口；输出与 token 梯度恢复原 batch 形状。
+卷积及 Ulysses 保留原有 batch 语义。连续 packed TND 仍使用物理 B=1。
+此修复不扩展 GDN 的原生状态 CP，也不改变原生算子的保存/重算策略。
+
 ## TP 与 SP
 
 TP 将完整注意力 heads 分配给不同 rank，CP 划分 token 区间。二者是独立的 mesh 轴。

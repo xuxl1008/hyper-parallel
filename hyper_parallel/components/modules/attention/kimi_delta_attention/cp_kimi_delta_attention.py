@@ -324,7 +324,7 @@ class KDAStateAllGather:
         self.group, self.rank, self.size = group, rank, size
 
     def gather_packed(self, packed: torch.Tensor) -> torch.Tensor:
-        """Collect native [1,H,128,256] summaries without a second packing copy.
+        """Collect native [B,H,128,256] summaries without a second packing copy.
 
         The autograd caller owns the returned storage and its reverse protocol;
         this metadata-only executor retains no per-invocation tensors.
@@ -332,9 +332,9 @@ class KDAStateAllGather:
         Args:
             packed: Packed state and transition tensors for the scan.
         """
-        output = packed.new_empty((self.size, *packed.shape[1:]))
+        output = packed.new_empty((self.size * packed.shape[0], *packed.shape[1:]))
         dist.all_gather_into_tensor(output, packed, group=self.group)
-        return output
+        return output.reshape(self.size, *packed.shape)
 
     def forward(self, state: torch.Tensor, matrix: torch.Tensor) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
         """Return the incoming state and this invocation's original local M.

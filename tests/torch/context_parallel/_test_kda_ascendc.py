@@ -154,6 +154,45 @@ def _check_dense_halo_layer(mesh):
         _assert_same(actual, expected, exact=False)
 
 
+
+def _check_dense_batch_state(mesh):
+    """Compare independent dense samples through native state exchange and replay."""
+    torch.manual_seed(1271 + mesh.get_local_rank())
+    shape = (2, 4097, 6, 128)
+    source = [torch.randn(shape).bfloat16().npu() for _ in range(4)]
+    source += [(torch.randn(shape[:-1]) - 1).bfloat16().npu(),
+               torch.zeros(6, device="npu"), torch.full((6, 128), -4., device="npu")]
+    seed = torch.randn_like(source[0]) * .1
+    for method in ("p2p", "allgather", "grouped_allgather_p2p", "recursive_doubling"):
+        executor = _projected_core(
+            mesh, heads=6, backend="ascendc", state_cp_method=method,
+            allgather_group_size=2 if method == "grouped_allgather_p2p" else 1)
+
+        def run(split=False, replay=False):
+            leaves = [tensor.detach().clone().requires_grad_() for tensor in source]
+
+            def call(*values):
+                return executor(*values[:5], a_log=values[5], dt_bias=values[6], sequence_info=None)
+
+            with torch.autocast("npu", dtype=torch.bfloat16):
+                if split:
+                    output = torch.cat([call(*(value[b:b + 1] if i < 5 else value
+                                               for i, value in enumerate(leaves))) for b in range(shape[0])])
+                else:
+                    output = checkpoint(call, *leaves, use_reentrant=False) if replay else call(*leaves)
+            grads = list(torch.autograd.grad(output, leaves, seed))
+            for gradient in grads[-2:]:
+                dist.all_reduce(gradient)
+            return [tensor.detach().cpu() for tensor in (output, *grads)]
+
+        actual, reference = run(), run(split=True)
+        for index, (value, expected) in enumerate(zip(actual, reference)):
+            torch.testing.assert_close(value, expected, rtol=0 if index < 6 else 1e-5,
+                                       atol=0 if index < 6 else 2e-6)
+        for value, expected in zip(run(replay=True), actual):
+            torch.testing.assert_close(value, expected, rtol=0, atol=0)
+
+
 def test_kda_ascendc_state() -> None:
     """Compare native state protocols and Ulysses hybrids on the same packed input."""
     torch.set_num_threads(1)
@@ -205,5 +244,6 @@ def test_kda_ascendc_state() -> None:
                     else:
                         _assert_same(actual, reference, exact=False)
         _check_dense_halo_layer(mesh)
+        _check_dense_batch_state(mesh)
     finally:
         dist.destroy_process_group()

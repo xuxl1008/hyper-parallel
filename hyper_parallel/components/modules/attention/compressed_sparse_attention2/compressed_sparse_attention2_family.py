@@ -123,19 +123,25 @@ def _validate(*, config: Any, module: nn.Module | None, context: Any, member: An
 
 def _build_local(*, config: Any = None, module: nn.Module | None = None, layer_idx: int = 0,
                  module_fqn: str = "", context: Any = None, use_fused_ops: bool = False,
+                 indexer_kl_backward: bool = False, overlap_main_kv_backward: bool = False,
+                 overlap_index_k_backward: bool = False,
                  indexer_load_balance: str = "none", main_kv_comm: str = "all_gather",
                  indexer_balance_block_size: int | None = None,
                  indexer_zigzag_min_length: int | None = None) -> nn.Module:
     """Retain CP options in family provenance without adding them to local math."""
     del module_fqn, indexer_load_balance, main_kv_comm, indexer_balance_block_size, indexer_zigzag_min_length
+    if overlap_main_kv_backward or overlap_index_k_backward:
+        raise ValueError("KV backward overlap requires CP > 1")
     implementation = (_TPCompressedSparseAttention2 if context is not None and context.get("tp_size", 1) > 1
                       else QuantizeCompressedSparseAttention2Module)
     return implementation(module, config=config, layer_idx=layer_idx, use_fused_ops=use_fused_ops,
-                          low_precision=_active_low_precision_config(context))
+                          indexer_kl_backward=indexer_kl_backward, low_precision=_active_low_precision_config(context))
 
 
 def _build_cp(*, config: Any = None, module: nn.Module | None = None, layer_idx: int = 0,
               module_fqn: str = "", context: Any = None, use_fused_ops: bool = False,
+              indexer_kl_backward: bool = False, overlap_main_kv_backward: bool = False,
+              overlap_index_k_backward: bool = False,
               indexer_load_balance: str = "none", main_kv_comm: str = "all_gather",
               indexer_balance_block_size: int | None = None,
               indexer_zigzag_min_length: int | None = None) -> nn.Module:
@@ -143,6 +149,8 @@ def _build_cp(*, config: Any = None, module: nn.Module | None = None, layer_idx:
     del module_fqn
     return CPCompressedSparseAttention2(
         module, config=config, layer_idx=layer_idx, use_fused_ops=use_fused_ops,
+        indexer_kl_backward=indexer_kl_backward, overlap_main_kv_backward=overlap_main_kv_backward,
+        overlap_index_k_backward=overlap_index_k_backward,
         indexer_load_balance=indexer_load_balance, main_kv_comm=main_kv_comm,
         indexer_balance_block_size=indexer_balance_block_size,
         indexer_zigzag_min_length=indexer_zigzag_min_length,
@@ -167,6 +175,8 @@ def CompressedSparseAttention2(  # pylint: disable=invalid-name
         *, config: Any = None, module: nn.Module | None = None, layer_idx: int = 0,
         module_fqn: str = "", context: Any = None, mesh: Any = None,
         use_fused_ops: bool = False, indexer_load_balance: str = "none",
+        indexer_kl_backward: bool = False, overlap_main_kv_backward: bool = False,
+        overlap_index_k_backward: bool = False,
         main_kv_comm: str = "all_gather", indexer_balance_block_size: int | None = None,
         indexer_zigzag_min_length: int | None = None,
 ) -> nn.Module:
@@ -181,6 +191,9 @@ def CompressedSparseAttention2(  # pylint: disable=invalid-name
         mesh: Optional prebuilt mesh for direct construction and layout binding.
         use_fused_ops: Select all three native entries; unsupported calls raise explicitly.
         indexer_load_balance: none, zigzag, greedy or hybrid; only selection tasks move.
+        indexer_kl_backward: Cache the original teacher and execute native KLGrad once in backward.
+        overlap_main_kv_backward: Launch shared main dKV before source KLGrad/main-Q VJPs; CP A2AV only.
+        overlap_index_k_backward: Submit Index K SUM reduction before its projection-gradient consumer.
         main_kv_comm: all_gather or document-prefix all_to_all_v.
         indexer_balance_block_size: Greedy/hybrid task size, defaulting to 2048.
         indexer_zigzag_min_length: Hybrid-only long-document threshold in raw tokens.
@@ -188,6 +201,8 @@ def CompressedSparseAttention2(  # pylint: disable=invalid-name
     return build_family(
         CompressedSparseAttention2, config=config, module=module, layer_idx=layer_idx,
         module_fqn=module_fqn, context=context, mesh=mesh, use_fused_ops=use_fused_ops,
+        indexer_kl_backward=indexer_kl_backward, overlap_main_kv_backward=overlap_main_kv_backward,
+        overlap_index_k_backward=overlap_index_k_backward,
         indexer_load_balance=indexer_load_balance, main_kv_comm=main_kv_comm,
         indexer_balance_block_size=indexer_balance_block_size,
         indexer_zigzag_min_length=indexer_zigzag_min_length,

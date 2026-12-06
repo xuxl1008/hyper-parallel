@@ -289,8 +289,10 @@ TP SUM is applied before normalizing across selected keys. The student uses
 complete Indexer heads and must not apply a second score SUM. Replicated native
 KL gradients are divided by TP for a single logical, loss-parallel objective.
 When loss parallelism is disabled, source-layout FSDP already averages the TP
-loss replicas, so this additional division is not applied. These two reduction
-contracts require separate full Trainer/FSDP validation before production use.
+loss replicas, so this additional division is not applied. The local validation
+covers the loss-parallel contract in an attention chain and the non-loss-parallel
+contract in a cropped TextTrainer with FSDP. This does not validate every TP/FSDP
+combination or full-width long-running training.
 
 This extension currently uses the forward-computed selected-key teacher. It
 does not adapt the separate backward-teacher implementation or enable Indexer
@@ -299,3 +301,23 @@ there is no silent reference fallback. Additional cost includes replicated
 Indexer computation and an FP32 `[B, local_Q, TopK]` teacher collective per
 active KL consumer. Main KV gradient contributions must still be summed across
 main-head shards.
+
+## Experimental original-teacher backward scheduling
+
+Three independent constructor arguments are available in this experimental implementation:
+
+- `indexer_kl_backward=False` preserves forward KLGrad. With `True`, the fused path caches the original selected-main-plus-sink teacher target and executes KLGrad once in true backward. The teacher formula and native student gradient calculation are unchanged. Teacher preparation is excluded from checkpoint replay in both variants.
+- `overlap_main_kv_backward=False` preserves the existing bank backward. With `True`, `indexer_kl_backward=True`, CP > 1 and `main_kv_comm="all_to_all_v"` are required. The shared main-bank gradient is submitted after every Full/Reindex/Reuse consumer has contributed. Source KLGrad and main-Q backward may run before the compressor consumes the owner gradient. Quantized main banks are not supported by this option.
+- `overlap_index_k_backward=False` preserves the existing Index K all-gather backward. With `True`, `indexer_kl_backward=True` and CP > 1 are required. All shared Index K gradient contributions reach one launch node; SUM reduce-scatter is submitted there, and its result is consumed immediately before the source Index K projection backward. The baseline reduction dtype and rank order are retained. This option supports floating Index K banks, including unequal owner lengths and empty owners; it does not introduce Index K all-to-all-v or quantized-bank support.
+
+All three options default to `False`. The schedules support complete first-order eager training backward. They are not general primitives for partial `autograd.grad`, higher-order gradients, static graphs or pipeline scheduling. Per-invocation state owns communication storage until wait; checkpoint early-stop drains a pending forward receipt. Actual overlap depends on graph readiness, peer readiness and resource contention. Enabling either overlap option does not guarantee lower step time.
+
+With `indexer_kl_backward=True`, native selection also returns FP32 selected logits. IDs and logits use the same sort permutation, document offsets, invalid-slot mask and owner restoration. The original teacher and a masked `log_softmax` of these logits produce the detached KL metric in forward. There is no student-probability underflow check or recovery GEMM on this path. Gradient computation still uses the native KLGrad inputs; the detached metric contributes no second gradient. Selection scores and scalar preparation are reused by checkpoint exclusion rather than recalculated during replay.
+
+Without load balancing, selected-score logging introduces no communication. With balancing, the existing TopK return packs int32 IDs and the bit representations of FP32 logits into one int32 row exchange. Local tasks use the existing bypass. The additional full-owner score payload is `batch * local_queries * topk * 4` bytes before the remote fraction is applied. These scores may also remain in the checkpoint selection cache; eliminating detached recovery inputs does not imply zero additional activation residency.
+
+The backward-only forward scalar remains a zero **gradient carrier**, not a measured KL loss. The Trainer reads `indexer_kl_loss` after each microstep, accumulates it in forward registration order and reduces it with token weights over DP/CP. It does not sum identical TP replicas or apply the task-loss backward seed to the metric. Standalone callers can use `aux_loss_scale_context()` and `take_aux_loss_metrics()` from `hyper_parallel.components.losses.aux_loss`. Standalone functional callers without selected logits retain the prior bounded probability-recovery logger; the model-selected-score path does not use it.
+
+The logit-derived scalar is mathematically the same KL, but is not promised to be bitwise identical to taking the logarithm of the probability returned by a different native kernel. Validate its numerical error independently against a high-precision reference. Outputs, TopK IDs and training gradients retain separate strict comparisons. These options neither cache/offload the dense global Index K gradient nor extend KL computation to Reuse layers.
+
+The validated scope includes CP2/CP8 attention chains and a six-layer TP2 × CP2 TextTrainer with FSDP, MoE, mHC, GAS2 and full checkpointing. Training tensors matched the reference bitwise; the independently computed logit-derived KL metric has separate floating-point tolerance. A further five-token padding-tail case produces non-finite gradients in the unmodified forward-KLGrad Trainer baseline and remains under investigation. It is not included in the passing Trainer scope. The overlap options remain disabled by default; small-bank device overlap is not evidence of a speedup at large CP.

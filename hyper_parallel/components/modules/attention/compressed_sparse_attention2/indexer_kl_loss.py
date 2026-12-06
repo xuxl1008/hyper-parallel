@@ -190,6 +190,8 @@ def shared_compressed_indexer_kl_loss(
         query_segments: tuple[tuple[int, int, int, int, int], ...] | None = None,
         use_fused: bool = False,
         teacher_reduce_sum: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        backward_only: bool = False, metric: Callable | None = None,
+        selected_scores: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Compute the sparse-stage DSA KL objective on V4.1 compressed keys.
 
@@ -220,10 +222,15 @@ def shared_compressed_indexer_kl_loss(
         use_fused: Require the official native KL gradient adapter.
         teacher_reduce_sum: Main-head SUM before teacher normalization. Defaults
             to reduce_sum for the reference head-sharded student contract.
+        backward_only: Compute the native student VJP in backward, keeping the original teacher.
+        metric: Recorder for the detached real KL when backward_only is enabled.
 
     Returns:
-        Scalar auxiliary loss connected only to student inputs.
+        Scalar auxiliary loss connected only to student inputs. In backward-only
+        mode the returned zero is an auxiliary edge; metric receives the true KL.
     """
+    if backward_only and not use_fused:
+        raise NotImplementedError("Deferred CSA2 KL currently requires use_fused_ops=True")
     if query_chunk_size <= 0:
         raise ValueError(f"query_chunk_size must be positive, got {query_chunk_size}")
     if not loss_coeff:
@@ -252,7 +259,7 @@ def shared_compressed_indexer_kl_loss(
         return sparse_lightning_indexer_kl_loss(
             index_query, index_key, merge_weight, attention_query.detach(), teacher_key.detach(),
             topk_indices, sinks.detach(), attention_scale, loss_coeff, query_chunk_size,
-            compress_ratio, query_segments, teacher_reduce_sum,
+            compress_ratio, query_segments, teacher_reduce_sum, backward_only, metric, selected_scores,
         )
     return _SharedCompressedIndexerKLLoss.apply(
         index_query,

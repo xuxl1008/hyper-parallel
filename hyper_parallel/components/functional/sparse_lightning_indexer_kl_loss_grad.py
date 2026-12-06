@@ -16,10 +16,14 @@
 
 from __future__ import annotations
 
-from functools import lru_cache
+from functools import lru_cache, partial
 from typing import Any, Callable
 
 import torch
+from torch.autograd.function import once_differentiable
+
+from hyper_parallel.core.activation_memory.api import checkpoint_exclude_wrapper
+from hyper_parallel.components.losses.aux_loss import AuxLossMetric
 
 from hyper_parallel.components.functional.lightning_indexer import validate_indexer_tensors
 from hyper_parallel.components.functional.sparse_flash_mla import CSATNDPlan, csa_tnd_plan
@@ -176,7 +180,7 @@ def causal_attention_teacher(
     Args:
         query: Detached main Q [batch, heads, local queries, dimension].
         key: Document-local main K prefix [batch, completed groups, dimension].
-        indices: Sorted selections, all visible keys for an ordinary partial row.
+        indices: Sorted selections, all visible keys for an ordinary partial_length row.
         sinks: Detached scalar logits, one per main attention head.
         scale: Main attention dot-product scale.
         ratio: Compression ratio.
@@ -188,15 +192,15 @@ def causal_attention_teacher(
         batch, heads, length, _ = query.shape
         width = indices.shape[-1]
         offset = key.shape[1] * ratio + residual - length
-        partial = min(length, max(0, ratio * width - 1 - offset))
+        partial_length = min(length, max(0, ratio * width - 1 - offset))
         target = query.new_zeros(indices.shape, dtype=torch.float32)
-        max_keys = min(key.shape[1], (offset + partial) // ratio) if partial else 0
+        max_keys = min(key.shape[1], (offset + partial_length) // ratio) if partial_length else 0
         if max_keys:
             prefix = key[:, :max_keys].float()
-            counts = (torch.arange(partial, device=query.device) + offset + 1) // ratio
+            counts = (torch.arange(partial_length, device=query.device) + offset + 1) // ratio
             valid = torch.arange(max_keys, device=query.device)[None, :] < counts[:, None]
-            for start in range(0, partial, chunk_size):
-                end = min(start + chunk_size, partial)
+            for start in range(0, partial_length, chunk_size):
+                end = min(start + chunk_size, partial_length)
                 scores = torch.einsum("bhqd,bkd->bhqk", query[:, :, start:end].float(), prefix) * scale
                 mask = valid[None, None, start:end]
                 scores.masked_fill_(~mask, -1.0e9)
@@ -205,15 +209,15 @@ def causal_attention_teacher(
                 target[:, start:end, :max_keys] = probability.masked_fill(~mask, 0).sum(1)
                 del scores, sink, probability
             del prefix
-            prefix_target = target[:, :partial]
+            prefix_target = target[:, :partial_length]
             if reduce_sum is None:
                 prefix_target.div_(prefix_target.sum(-1, keepdim=True).clamp_min(torch.finfo(torch.float32).tiny))
         # Reuse a bounded FP32 bank across Q chunks within this teacher call.
         # Larger banks remain in their input dtype and are converted only
         # after selected-key gathering; never retain activation caches across
         # layers or training steps.
-        bank = _teacher_bank(key, batch * (length-partial) * width)
-        for start in range(partial, length, chunk_size):
+        bank = _teacher_bank(key, batch * (length-partial_length) * width)
+        for start in range(partial_length, length, chunk_size):
             end = min(start + chunk_size, length)
             target[:, start:end] = compressed_attention_teacher(
                 query[:, :, start:end], bank, indices[:, start:end], sinks, scale, normalize=reduce_sum is None,
@@ -222,6 +226,9 @@ def causal_attention_teacher(
             target = reduce_sum(target)
             target = target / target.sum(-1, keepdim=True).clamp_min(torch.finfo(torch.float32).tiny)
         return target
+
+
+_cached_causal_attention_teacher = checkpoint_exclude_wrapper(causal_attention_teacher)
 
 
 def _stable_prediction_log(
@@ -249,6 +256,118 @@ def _stable_prediction_log(
             logits = (logits * merge.unsqueeze(-1)).sum(dim=2).masked_fill(selected < 0, -1.0e9)
             log_prediction[batch, chosen] = logits.log_softmax(-1).masked_fill(selected < 0, 0)[0]
     return log_prediction
+
+
+@torch.no_grad()
+def _selected_score_kl(scores: torch.Tensor, target: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
+    """Compute the original KL from paired logits without a device-to-host condition."""
+    if scores.shape != target.shape or indices.shape != target.shape:
+        raise ValueError("Selected KL scores, teacher and IDs must have identical shapes")
+    valid = indices >= 0
+    logits = scores.float().masked_fill(~valid, -torch.inf)
+    # Empty rows must not feed an all-negative-infinity vector to log-softmax.
+    logits = logits.masked_fill(~valid.any(dim=-1, keepdim=True), 0)
+    log_prediction = logits.log_softmax(-1).masked_fill(~valid, 0)
+    target = target.masked_fill(~valid, 0)
+    return (target * (target.clamp_min(torch.finfo(torch.float32).tiny).log() - log_prediction)).sum()
+
+
+_cached_selected_score_kl = checkpoint_exclude_wrapper(_selected_score_kl)
+
+
+class _DeferredSparseLightningIndexerKL(torch.autograd.Function):
+    """Cache the original target; run one native VJP in complete first-order backward.
+
+    The zero forward output carries an auxiliary gradient, not a KL metric.
+    Selected-score logging supplies no metric callback here. For standalone
+    calls without scores, scalar recovery is delayed by at most one KL invocation in a Trainer
+    microstep. This releases the student gradients before the host underflow
+    check, without accumulating every layer's logging inputs across backward.
+    """
+
+    @staticmethod
+    def forward(ctx: Any, query: torch.Tensor, key: torch.Tensor, weights: torch.Tensor,
+                indices: torch.Tensor, target: torch.Tensor, ratio: int, residual: int,
+                plan: CSATNDPlan | None, factor: float, metric_factor: tuple[float, float],
+                metric: Callable | None, chunk_size: int) -> torch.Tensor:
+        """Save checkpoint-managed inputs and the already cached detached teacher."""
+        ctx.save_for_backward(query, key, weights, indices, target)
+        ctx.ratio, ctx.residual, ctx.plan = ratio, residual, plan
+        ctx.factor, ctx.metric_factor, ctx.metric = factor, metric_factor, metric
+        ctx.chunk_size = chunk_size
+        return query.new_zeros((), dtype=torch.float32)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx: Any, seed: torch.Tensor) -> tuple:
+        """Release native gradients before checking this invocation's scalar log."""
+        if isinstance(ctx.metric, AuxLossMetric):
+            ctx.metric.flush()
+        query, key, weights, indices, target = ctx.saved_tensors
+        kernel, _ = _load_kl_ops()
+        with torch.autocast(device_type=query.device.type, enabled=False):
+            if ctx.plan is None:
+                batch, length, heads, dim = query.shape
+                options, metadata = _kl_metadata(query.device, batch, length, heads, dim,
+                                                  key.shape[1], indices.shape[-1], ctx.ratio, ctx.residual)
+                dq, dk, dw, prediction = kernel(
+                    query.contiguous(), key.contiguous().view(batch, key.shape[1], 1, dim),
+                    weights.float().contiguous(), indices.unsqueeze(2).int().contiguous(), target.unsqueeze(2),
+                    metadata=metadata, **options,
+                )
+                dk = dk.squeeze(2)
+            else:
+                options, metadata = _tnd_kl_metadata(ctx.plan, query.device, query.shape[1], query.shape[2], ctx.ratio)
+                dq, dk, dw, prediction = kernel(query, key.unsqueeze(1), weights.float(), indices,
+                                               target.unsqueeze(1), metadata=metadata, **options)
+                dk = dk.squeeze(1)
+            if ctx.metric is not None:
+                calculation = partial(
+                    _record_deferred_kl_metric, prediction.detach(), query.detach(), key.detach(),
+                    weights.detach(), indices.detach(), target.detach(), ctx.plan, ctx.chunk_size,
+                    ctx.metric_factor, ctx.metric,
+                )
+                if isinstance(ctx.metric, AuxLossMetric):
+                    ctx.metric.defer(calculation)
+                else:
+                    calculation()
+            gradients = tuple(value.float() * (seed * ctx.factor) for value in (dq, dk, dw))
+        return (*gradients, *((None,) * 9))
+
+
+def _record_deferred_kl_metric(prediction: torch.Tensor, query: torch.Tensor, key: torch.Tensor,
+                              weights: torch.Tensor, indices: torch.Tensor, target: torch.Tensor,
+                              plan: CSATNDPlan | None, chunk_size: int,
+                              factor: tuple[float, float], metric: Callable) -> None:
+    """Finish an exact scalar contribution while its recovery inputs are available."""
+    with torch.no_grad(), torch.autocast(device_type=query.device.type, enabled=False):
+        log_prediction = _deferred_prediction_log(prediction, query, key, weights, indices, plan, chunk_size)
+        loss = (target * (target.clamp_min(torch.finfo(torch.float32).tiny).log() - log_prediction)).sum()
+        metric((loss * factor[0]) * factor[1])
+
+
+def _deferred_prediction_log(prediction: torch.Tensor, query: torch.Tensor, key: torch.Tensor,
+                             weights: torch.Tensor, indices: torch.Tensor, plan: CSATNDPlan | None,
+                             chunk_size: int) -> torch.Tensor:
+    """Recover stable logs from the current bounded metric task's detached inputs."""
+    if plan is None:
+        return _stable_prediction_log(prediction[:, :, 0], query, key, weights, indices, chunk_size)
+    valid = indices[:, 0] >= 0
+    # One check for the whole packed call avoids a host wait for every document.
+    if not bool(((prediction[:, 0] <= 0) & valid).any()):
+        return prediction[:, 0].masked_fill(~valid, 1).log()
+    parts = []
+    q_start = k_start = 0
+    for q_length, k_length in zip(plan.q_lengths, plan.k_lengths):
+        selected = slice(q_start, q_start + q_length)
+        parts.append(_stable_prediction_log(
+            prediction[selected, 0].unsqueeze(0), query[selected].unsqueeze(0),
+            key[k_start:k_start + k_length].unsqueeze(0), weights[selected].unsqueeze(0),
+            indices[selected, 0].unsqueeze(0), chunk_size,
+        )[0])
+        q_start += q_length
+        k_start += k_length
+    return torch.cat(parts)
 
 
 class _SparseLightningIndexerKLLoss(torch.autograd.Function):
@@ -285,7 +404,7 @@ class _SparseLightningIndexerKLLoss(torch.autograd.Function):
         batch, length, heads, dim = query.shape
         kl_grad, _ = _load_kl_ops()
         with torch.no_grad(), torch.autocast(device_type=query.device.type, enabled=False):
-            target = causal_attention_teacher(
+            target = _cached_causal_attention_teacher(
                 attention_query, main_key, indices, sinks, scale, ratio, residual, chunk_size, teacher_reduce_sum,
             )
             options, metadata = _kl_metadata(
@@ -324,6 +443,8 @@ def _bsnd_sparse_lightning_indexer_kl_loss(
         scale: float, coefficient: float, chunk_size: int, ratio: int,
         segment: tuple[int, int, int, int, int],
         teacher_reduce_sum: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        backward_only: bool = False, metric: Callable | None = None,
+        selected_scores: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Fuse one document segment per batch item with the original KL denominator.
 
@@ -355,6 +476,24 @@ def _bsnd_sparse_lightning_indexer_kl_loss(
     selected = torch.where(selected >= 0, selected - key_start, -1)
     if selected.shape[-1] < 512:
         selected = torch.nn.functional.pad(selected, (0, 512-selected.shape[-1]), value=-1)
+    if backward_only:
+        target = _cached_causal_attention_teacher(
+            attention_query[:, :, start:end], main_key[:, key_start:key_end], selected,
+            sinks, scale, ratio, residual, chunk_size, teacher_reduce_sum,
+        )
+        if selected_scores is not None:
+            scores = selected_scores[:, start:end]
+            scores = torch.nn.functional.pad(scores, (0, selected.shape[-1]-scores.shape[-1]), value=-torch.inf)
+            scalar = _cached_selected_score_kl(scores, target, selected)
+            if metric is not None:
+                metric((scalar * (coefficient / (query.shape[0] * (end-start)))) * ((end-start) / query.shape[1]))
+        loss = _DeferredSparseLightningIndexerKL.apply(
+            query[:, start:end], key[:, key_start:key_end], weights[:, start:end], selected, target,
+            ratio, residual, None, coefficient / (query.shape[0] * (end-start)),
+            (coefficient / (query.shape[0] * (end-start)), (end-start) / query.shape[1]),
+            None if selected_scores is not None else metric, chunk_size,
+        )
+        return total + loss * ((end-start) / query.shape[1])
     loss = _SparseLightningIndexerKLLoss.apply(
         query[:, start:end], key[:, key_start:key_end], weights[:, start:end],
         attention_query[:, :, start:end], main_key[:, key_start:key_end], selected, sinks,
@@ -418,6 +557,8 @@ def sparse_lightning_indexer_kl_loss(
         main_key: torch.Tensor, indices: torch.Tensor, sinks: torch.Tensor, scale: float,
         coefficient: float, chunk_size: int, ratio: int, segments: tuple,
         teacher_reduce_sum: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        backward_only: bool = False, metric: Callable | None = None,
+        selected_scores: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Batch packed student KL without changing the detached teacher or normalization.
 
@@ -436,15 +577,23 @@ def sparse_lightning_indexer_kl_loss(
         segments: Local Q start/end, document K start/prefix end and residual.
         teacher_reduce_sum: Optional TP SUM before teacher normalization; student
             inputs already contain all Indexer heads and are not reduced.
+        backward_only: Cache the original teacher and compute native gradients in backward.
+        metric: Optional recorder for the real detached KL in backward-only mode.
+        selected_scores: Optional detached FP32 selection logits paired with indices.
+            These produce a stable forward KL metric without recovering log probabilities in backward.
 
     Returns:
         Scalar KL normalized by all local queries, including empty-prefix rows.
+        With backward_only, return a zero gradient carrier and publish the real
+        coefficient-weighted KL to metric: in forward when selected_scores are provided,
+        otherwise during backward.
         The external teacher retains its per-document bounded computation.
     """
     if len(segments) == 1:
         return _bsnd_sparse_lightning_indexer_kl_loss(
             query, key, weights, attention_query, main_key, indices, sinks,
             scale, coefficient, chunk_size, ratio, segments[0], teacher_reduce_sum,
+            backward_only, metric, selected_scores,
         )
     if query.shape[0] != 1:
         raise ValueError("Packed Lightning Indexer KL requires batch size one")
@@ -457,12 +606,26 @@ def sparse_lightning_indexer_kl_loss(
     cursor = 0
     with torch.no_grad(), torch.autocast(device_type=query.device.type, enabled=False):
         for start, end, key_start, key_end, residual in plan.segments:
-            targets.append(causal_attention_teacher(
+            targets.append(_cached_causal_attention_teacher(
                 attention_query[:, :, start:end], main_key[:, key_start:key_end],
                 selected[cursor:cursor+end-start, 0].unsqueeze(0), sinks, scale, ratio, residual, chunk_size,
                 teacher_reduce_sum,
             )[0])
             cursor += end-start
+    if backward_only:
+        target = torch.cat(targets).contiguous()
+        if selected_scores is not None:
+            scores = plan.query(selected_scores)
+            scores = torch.nn.functional.pad(scores, (0, selected.shape[-1]-scores.shape[-1]), value=-torch.inf)
+            scalar = _cached_selected_score_kl(scores, target, selected[:, 0])
+            if metric is not None:
+                metric(scalar * (coefficient / query.shape[1]))
+        loss = _DeferredSparseLightningIndexerKL.apply(
+            plan.query(query), plan.key(key), plan.query(weights), selected, target,
+            ratio, 0, plan, 1.0, (coefficient / query.shape[1], 1.0),
+            None if selected_scores is not None else metric, chunk_size,
+        )
+        return total + loss * (coefficient / query.shape[1])
     loss = _SparseLightningIndexerKLLossTND.apply(
         plan.query(query), plan.key(key), plan.query(weights), selected,
         torch.cat(targets).contiguous(), ratio, plan, chunk_size,

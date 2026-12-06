@@ -50,6 +50,7 @@ class CSA2IndexerOutput:
     index_query: torch.Tensor
     merge_weight: torch.Tensor
     index_key_cache: torch.Tensor | None = None
+    selected_scores: torch.Tensor | None = None
 
 
 def _run_lightning_indexer(
@@ -57,7 +58,8 @@ def _run_lightning_indexer(
         top_k: int, compress_ratio: int, query_offset: int,
         reduce_sum: Callable[[torch.Tensor], torch.Tensor] | None,
         minimum_key_indices: torch.Tensor | None, query_segments: tuple | None,
-) -> torch.Tensor:
+        return_scores: bool = False,
+) -> torch.Tensor | tuple:
     """Run LI V2 with explicit adapter errors and native capability validation."""
     if reduce_sum is not None:
         raise NotImplementedError("Fused LightningIndexer does not support TP score reduction before TopK")
@@ -70,7 +72,8 @@ def _run_lightning_indexer(
         length = query.shape[1]
         raw_end = query_offset + length
         query_segments = ((0, length, 0, raw_end // compress_ratio, raw_end % compress_ratio),)
-    return lightning_indexer(query, key, merge_weight, compress_ratio, top_k, query_segments)
+    return lightning_indexer(query, key, merge_weight, compress_ratio, top_k, query_segments,
+                             return_scores=return_scores)
 
 
 def _causal_key_bounds(
@@ -699,20 +702,26 @@ class CSA2Indexer(nn.Module):
             minimum_key_indices: torch.Tensor | None = None, query_segments: tuple | None = None,
             document_lengths: tuple[int, ...] = (), prepare_attention: Callable | None = None,
             block_plan: Any = None, key_position_embeddings: tuple | None = None,
-            causal_upper: torch.Tensor | None = None,
+            causal_upper: torch.Tensor | None = None, return_scores: bool = False,
     ) -> CSA2IndexerOutput:
         """Project owner queries and select keys; exclusion fixes TopK during replay."""
         del document_lengths
         cos, sin = compress_position_embeddings
         prepared_key = self.prepare_key(latent, cos, sin, index_key, block_plan, key_position_embeddings)
-        if prepare_attention is not None:
-            prepare_attention()
-        query = self._project_index_query(query_residual, cos, sin)
-        weights = self.weights_proj(hidden_states.detach())
-        if weights.shape[-1] != query.shape[2]:
-            raise ValueError("Indexer query and merge weights must have matching head counts")
-        weights = weights * (self.head_dim**-0.5 * self.global_num_heads**-0.5)
-        key = self.exchange_key(prepared_key)
+        try:
+            if prepare_attention is not None:
+                prepare_attention()
+            query = self._project_index_query(query_residual, cos, sin)
+            weights = self.weights_proj(hidden_states.detach())
+            if weights.shape[-1] != query.shape[2]:
+                raise ValueError("Indexer query and merge weights must have matching head counts")
+            weights = weights * (self.head_dim**-0.5 * self.global_num_heads**-0.5)
+            key = self.exchange_key(prepared_key)
+        except BaseException:
+            drain = getattr(prepared_key, "drain", None)
+            if drain is not None:
+                drain()
+            raise
         index_key_cache = None
         if isinstance(key, CSA2CacheTensor):
             # Preserve producer bytes while decoding the differentiable scoring key.
@@ -721,19 +730,21 @@ class CSA2Indexer(nn.Module):
         elif self.owns_key and self._qk_policy is not None:
             # Local owners share one quantization between scoring and publication.
             key, index_key_cache = self._qk_policy.pack_owned_key(key)
-        selected, candidates = self._run_selection(
+        selection = self._run_selection(
             query, key, weights, candidate_blocks, query_offset, reduce_sum,
-            minimum_key_indices, query_segments, causal_upper,
+            minimum_key_indices, query_segments, causal_upper, return_scores=return_scores,
         )
+        selected, candidates = selection[:2]
         return CSA2IndexerOutput(
-            selected, key, candidates, query, weights, index_key_cache=index_key_cache
+            selected, key, candidates, query, weights, index_key_cache=index_key_cache,
+            selected_scores=selection[2] if return_scores else None,
         )
 
     def enable_selection_exclude(self) -> None:
         """Reuse the discrete selection during activation recomputation."""
         object.__setattr__(self, "_selection_region", checkpoint_exclude_wrapper(self._select_tokens))
 
-    def _run_selection(self, *args: Any, **kwargs: Any) -> tuple[torch.Tensor, torch.Tensor | None]:
+    def _run_selection(self, *args: Any, **kwargs: Any) -> tuple:
         """Select directly, or reuse the result retained by the checkpoint region."""
         selection = self._select_tokens if self._selection_region is None else self._selection_region
         return selection(*args, **kwargs)
@@ -747,14 +758,22 @@ class CSA2Indexer(nn.Module):
             candidate_blocks: torch.Tensor | None, query_offset: int,
             reduce_sum: Callable[[torch.Tensor], torch.Tensor] | None,
             minimum_key_indices: torch.Tensor | None, query_segments: tuple | None,
-            causal_upper: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+            causal_upper: torch.Tensor | None = None, return_scores: bool = False,
+    ) -> tuple:
         """Select the requested implementation without changing candidate policies."""
         if self.use_fused and (self.is_candidate_source or self.uses_candidates):
             return self._select_fused_candidates(
                 query, key, merge_weight, candidate_blocks, query_offset, reduce_sum,
-                minimum_key_indices, query_segments,
+                minimum_key_indices, query_segments, return_scores,
             )
+        if return_scores:
+            if not self.use_fused or reduce_sum is not None:
+                raise ValueError("Selected-score KL requires complete fused Indexer scores")
+            selected, scores = _run_lightning_indexer(
+                query, key, merge_weight, min(self.index_topk, key.shape[1]), self.compress_ratio,
+                query_offset, reduce_sum, minimum_key_indices, query_segments, return_scores=True,
+            )
+            return selected, None, scores
         if self.is_candidate_source:
             topk_indices, candidate_blocks = compressed_causal_topk_and_candidates(
                 query,
@@ -806,7 +825,7 @@ class CSA2Indexer(nn.Module):
         return topk_indices, candidate_blocks
 
     def _select_fused_candidates(self, query, key, weights, candidates, query_offset,
-                                 reduce_sum, minimum_key_indices, segments):
+                                 reduce_sum, minimum_key_indices, segments, return_scores=False):
         """Preserve candidate ownership while selecting the official native implementation."""
         if reduce_sum is not None:
             raise NotImplementedError("Fused candidate selection does not support TP score reduction")
@@ -826,9 +845,11 @@ class CSA2Indexer(nn.Module):
             raw_end = query_offset + length
             segments = ((0, length, 0, raw_end // self.compress_ratio, raw_end % self.compress_ratio),)
         count = min(self.index_topk, key.shape[1])
-        selected, produced = lightning_indexer_candidates(
+        selection = lightning_indexer_candidates(
             query, key, weights, ratio=self.compress_ratio, topk=count, segments=segments,
             block_size=self.candidate_block_size, pool_size=self.candidate_topk_blocks,
-            candidates=None if self.is_candidate_source else candidates,
+            candidates=None if self.is_candidate_source else candidates, return_scores=return_scores,
         )
-        return selected, produced if self.is_candidate_source else candidates
+        selected, produced = selection[:2]
+        result = selected, produced if self.is_candidate_source else candidates
+        return (*result, selection[2]) if return_scores else result

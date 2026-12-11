@@ -28,9 +28,6 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 import torch
 
 from hyper_parallel.trainer.runtime.timers import get_timers
-from hyper_parallel.components.peft.state_dict import (
-    export_lora_adapter, save_lora_config, validate_lora_checkpoint,
-)
 from hyper_parallel.components.checkpoint import build_checkpointer
 from hyper_parallel.components.checkpoint.dcp_checkpointer import (
     STEP_PREFIX,
@@ -43,9 +40,10 @@ from hyper_parallel.components.optim.mixed_precision_optimizer import (
     MixedPrecisionOptimizer,
 )
 from hyper_parallel.core.distributed_checkpoint.async_persist import build_staged_state_dict
-from hyper_parallel.core.distributed_checkpoint.utils import flatten_state_dict
+from hyper_parallel.core.distributed_checkpoint.utils import all_gather_object, flatten_state_dict
 from hyper_parallel.core.optimizer.muon import Muon
 from hyper_parallel.core.optimizer.optimizer import ChainedOptimizer
+from hyper_parallel.data.batching.elastic_online import online_state
 from hyper_parallel.high_availability.group_registry import is_recovery_reboot
 from hyper_parallel.models._transformers.checkpoint_loader import CheckpointManager
 from hyper_parallel.models._transformers.model_builder import (
@@ -134,7 +132,35 @@ class CheckpointerCallback(Callback):
         """Read the checkpoint configuration and build the checkpointer."""
         super().__init__(trainer)
         ckpt_cfg = trainer.config.checkpoint
-        self._configure_save_policy(ckpt_cfg, getattr(trainer, "model", None))
+        # ``save_ckpt`` gates the write path only --- this callback is also
+        # registered for restore-only runs. Folding it into the cadence fields
+        # makes "saving is off" structural (there is simply no cadence) instead
+        # of a second enable check inside every save hook.
+        self._save_ckpt = ckpt_cfg.save_ckpt
+        self._checkpoint_dir = ckpt_cfg.checkpoint_dir
+        self._save_steps = ckpt_cfg.save_steps if self._save_ckpt else 0
+        self._save_epochs = ckpt_cfg.save_epochs if self._save_ckpt else 0
+        save_time_interval_minutes = float(ckpt_cfg.save_time_interval_minutes)
+        if not math.isfinite(save_time_interval_minutes):
+            raise ValueError("checkpoint.save_time_interval_minutes must be finite")
+        self._save_time_interval_seconds = (
+            max(save_time_interval_minutes, 0.0) * 60.0
+            if self._save_ckpt
+            else 0.0
+        )
+        self._next_time_save: Optional[float] = None
+        self._save_total_limit = ckpt_cfg.save_total_limit
+        self._is_async = ckpt_cfg.is_async
+        self._is_peft = ckpt_cfg.is_peft
+        self._save_optimizer = ckpt_cfg.save_optimizer
+        self._save_train_state = ckpt_cfg.save_train_state
+        self._save_hf_weights = ckpt_cfg.save_hf_weights
+        self._save_extra_state_per_rank = ckpt_cfg.save_extra_state_per_rank
+
+        if self._save_hf_weights and self._is_peft:
+            raise ValueError(
+                "checkpoint.save_hf_weights does not yet support PEFT checkpoints"
+            )
 
         self._restore_from = ckpt_cfg.restore_from
         self._restore_optimizer = ckpt_cfg.restore_optimizer
@@ -166,44 +192,6 @@ class CheckpointerCallback(Callback):
             if self._save_hf_weights
             else None
         )
-
-    def _configure_save_policy(self, ckpt_cfg: Any, model: Any) -> None:
-        """Read save cadence and validate optional adapter export settings."""
-        # ``save_ckpt`` gates the write path only --- this callback is also
-        # registered for restore-only runs. Folding it into the cadence fields
-        # makes "saving is off" structural (there is simply no cadence) instead
-        # of a second enable check inside every save hook.
-        self._save_ckpt = ckpt_cfg.save_ckpt
-        self._checkpoint_dir = ckpt_cfg.checkpoint_dir
-        self._save_steps = ckpt_cfg.save_steps if self._save_ckpt else 0
-        self._save_epochs = ckpt_cfg.save_epochs if self._save_ckpt else 0
-        save_time_interval_minutes = float(ckpt_cfg.save_time_interval_minutes)
-        if not math.isfinite(save_time_interval_minutes):
-            raise ValueError("checkpoint.save_time_interval_minutes must be finite")
-        self._save_time_interval_seconds = (
-            max(save_time_interval_minutes, 0.0) * 60.0
-            if self._save_ckpt
-            else 0.0
-        )
-        self._next_time_save: Optional[float] = None
-        self._save_total_limit = ckpt_cfg.save_total_limit
-        self._is_async = ckpt_cfg.is_async
-        self._is_peft = ckpt_cfg.is_peft
-        self._save_optimizer = ckpt_cfg.save_optimizer
-        self._save_train_state = ckpt_cfg.save_train_state
-        self._save_hf_weights = ckpt_cfg.save_hf_weights
-        self._save_peft_adapter = ckpt_cfg.save_peft_adapter
-        lora_state = getattr(model, "_hp_lora_state", None)
-        if self._save_peft_adapter and (lora_state is None or not self._save_ckpt):
-            raise ValueError("save_peft_adapter requires a built LoRA model and save_ckpt=true")
-        if lora_state is not None and self._is_async:
-            raise ValueError("LoRA checkpointing currently requires synchronous saving")
-        self._save_extra_state_per_rank = ckpt_cfg.save_extra_state_per_rank
-
-        if self._save_hf_weights and self._is_peft:
-            raise ValueError(
-                "checkpoint.save_hf_weights does not yet support PEFT checkpoints"
-            )
 
     # ------------------------------------------------------------------
     # Hook dispatchers
@@ -396,6 +384,9 @@ class CheckpointerCallback(Callback):
                 "python": random.getstate(),
             },
         }
+        reader_layout = self._online_reader_layout()
+        if reader_layout is not None and self._save_extra_state_per_rank:
+            extra["online_reader_layout"] = reader_layout
         meter = getattr(self.trainer, "environ_meter_callback", None)
         if meter is not None:
             extra["environ_meter"] = meter.state_dict()
@@ -524,27 +515,17 @@ class CheckpointerCallback(Callback):
         cleanup_targets = (
             [external.optimizer_for_dcp()] if external is not None and optimizers else optimizers
         )
-        self._finalize_checkpoint_save(save_dir, state.global_step, save_async, cleanup_targets)
-        timers("checkpoint_save").stop()
-
-    def _finalize_checkpoint_save(
-        self, save_dir: str, global_step: int, save_async: bool, optimizers: List[Any],
-    ) -> None:
-        """Clean transient optimizer views, export weights and rotate completed saves."""
-        for optimizer in optimizers:
+        for optimizer in cleanup_targets:
             _cleanup_muon_checkpoint_state(optimizer)
-        if getattr(self.trainer.model, "_hp_lora_state", None) is not None:
-            save_lora_config(self.trainer.model, save_dir)
-            if self._save_peft_adapter:
-                export_lora_adapter(self.trainer.model, os.path.join(save_dir, "adapter"))
         if self._save_hf_weights:
             # The full-weight gather is memory-intensive, so never overlap it
             # with an asynchronous DCP persistence job.
             self.checkpointer.maybe_wait_for_async_save()
-            self._save_hf_checkpoint(save_dir, global_step)
+            self._save_hf_checkpoint(save_dir, state.global_step)
             self._rotate_checkpoints()
         elif not save_async:
             self._rotate_checkpoints()
+        timers("checkpoint_save").stop()
 
     def _save_hf_checkpoint(self, save_dir: str, global_step: int) -> None:
         """Collect and export one Transformers-compatible model checkpoint."""
@@ -828,9 +809,10 @@ class CheckpointerCallback(Callback):
         """Reject a dense restore skeleton that drops externally recorded optimizer keys."""
         if load_plan is None or not self._restore_optimizer:
             return
-        missing_optimizer_keys = load_plan.persisted_optimizer_keys - _state_leaf_keys(
-            checkpoint_state.get("optimizer", {})
-        )
+        available = _state_leaf_keys(checkpoint_state.get("optimizer", {}))
+        if getattr(load_plan, "optimizer_keys_are_global", False):
+            available = frozenset().union(*all_gather_object(available, self.trainer.world_size, use_collectives=True))
+        missing_optimizer_keys = load_plan.persisted_optimizer_keys - available
         if missing_optimizer_keys:
             raise RuntimeError(f"Dense optimizer skeleton lost persisted keys: {sorted(missing_optimizer_keys)}")
 
@@ -926,8 +908,6 @@ class CheckpointerCallback(Callback):
             "Loading checkpoint from %s: configured restore_optimizer=%s",
             restore_path, self._restore_optimizer,
         )
-        if getattr(self.trainer.model, "_hp_lora_state", None) is not None:
-            validate_lora_checkpoint(self.trainer.model, restore_path)
         external = get_model_external_state(self.trainer.model)
         runtime = None
         load_plan = None
@@ -956,6 +936,7 @@ class CheckpointerCallback(Callback):
             strict_model=True,
             extra_state_skeleton=extra_state_skeleton,
         )
+        self._restore_rank_data_state(restore_path, checkpoint_state)
         if not defer_optimizer:
             self._validate_optimizer_payload(checkpoint_state, load_plan)
         model_integration = getattr(self.trainer, "model_integration", None)
@@ -999,6 +980,46 @@ class CheckpointerCallback(Callback):
             start_epoch,
             start_step,
         )
+
+    def _online_reader_layout(self) -> Optional[Dict[str, Any]]:
+        """Describe the mesh that assigned physical ranks to Online readers."""
+        context = getattr(self.trainer, "dataloader_context", None)
+        if context is None or not hasattr(self.trainer.train_dataloader, "needs_rank_states"):
+            return None
+        mesh = self.trainer.mesh
+        return {"pp": mesh.pp_size, "dp": mesh.dp_size, "cp": mesh.cp_size, "tp": mesh.tp_size,
+                "ep": mesh.ep_size, "tp_source": context.tp_source_rank}
+
+    def _restore_rank_data_state(self, restore_path: str, checkpoint_state: Dict[str, Any]) -> None:
+        """Resolve logical loader ownership independently of current model-parallel ranks."""
+        if not self._restore_train_state:
+            return
+        extra = checkpoint_state["extra_state"]
+        saved = extra.get("online_reader_layout")
+        current = self._online_reader_layout()
+        if saved is not None and saved != current:
+            extra.pop("rng_state", None)
+        needs_rank_states = getattr(self.trainer.train_dataloader, "needs_rank_states", None)
+        if not self._restore_dataloader_state or needs_rank_states is None:
+            return
+        readers_changed = saved is not None and current is not None and any(
+            saved[key] != current[key] for key in ("dp", "cp", "tp", "pp", "tp_source")
+        )
+        data_state = extra.get("train_dataloader")
+        # Older rank files have no mesh tag. An idle TP replica can become a reader at the same DP coordinate.
+        idle_reader = (saved is None and current is not None and extra["global_step"] > 0
+                       and online_state(data_state or {}).get("batches_yielded") == 0
+                       and self.trainer.dataloader_context.build_on_rank())
+        if readers_changed or idle_reader or needs_rank_states(data_state) is True:
+            load_states = self.checkpointer.load_rank_dataloader_states
+            if saved is None:
+                states = load_states(restore_path, extra["global_step"])
+            else:
+                # In [PP, DP, CP, TP] order, use one producing TP coordinate on stage/CP zero.
+                stride = saved["cp"] * saved["tp"]
+                readers = range(saved["tp_source"] or 0, saved["dp"] * stride, stride)
+                states = load_states(restore_path, extra["global_step"], readers)
+            extra["train_dataloader"] = {"rank_states": states}
 
     def _apply_extra_state(self, extra: Dict[str, Any]) -> None:
         """Restore progress, scheduler, dataloader position and RNG state."""

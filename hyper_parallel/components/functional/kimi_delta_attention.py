@@ -301,6 +301,9 @@ def _prepare_kda_wy(
     )
 
     gate_pair = gate.unsqueeze(-2) - gate.unsqueeze(-3)
+    # Future positions can overflow exp under strong decay. Mask before exp
+    # so the excluded terms cannot produce 0 * inf in the backward pass.
+    gate_pair.masked_fill_(~strict_causal.unsqueeze(-1), 0)
     key_pair = torch.einsum(
         "...ik,...jk,...ijk->...ij",
         key,
@@ -339,6 +342,7 @@ def _run_kda_chunks(
         u_i = u[:, :, chunk_idx]
 
         relative_gate = gate_i.unsqueeze(-2) - gate_i.unsqueeze(-3)
+        relative_gate.masked_fill_(~causal.unsqueeze(-1), 0)
         qk = torch.einsum(
             "bhik,bhjk,bhijk->bhij",
             query_i,
@@ -565,6 +569,7 @@ def torch_kda_state_summary(
         chunk_size, chunk_size, dtype=torch.bool, device=key.device,
     ).tril(diagonal=-1)
     gate_pair = gate.unsqueeze(-2) - gate.unsqueeze(-3)
+    gate_pair.masked_fill_(~strict_causal.unsqueeze(-1), 0)
     key_pair = torch.einsum(
         "...ik,...jk,...ijk->...ij", key, key, gate_pair.exp(),
     )

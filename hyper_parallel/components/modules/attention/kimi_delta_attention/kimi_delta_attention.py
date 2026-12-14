@@ -15,6 +15,7 @@
 """Complete training-time KDA algorithm, independent of CP resource binding."""
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import Any
 
 import torch
@@ -37,6 +38,18 @@ from hyper_parallel.components.modules.attention.linear_attention_utils.layer_ad
 )
 
 
+@lru_cache(maxsize=1)
+def _fla_rms_norm_gated():
+    """Load the optional training kernels only when the caller selects FLA."""
+    try:
+        from fla.modules.norm.fused_norm_gate import rms_norm_gated  # pylint: disable=import-outside-toplevel
+        # This import registers both training kernels with FLA's backend dispatcher.
+        import fla.modules.norm.triton_ascend.fused_norm_gate  # pylint: disable=import-outside-toplevel,unused-import
+    except ImportError as exc:
+        raise ImportError("fused_output_gate requires FLA with Triton-Ascend gated RMSNorm support") from exc
+    return rms_norm_gated
+
+
 class KimiRMSNormGated(nn.Module):
     """Per-head RMSNorm followed by the sigmoid output gate used by KDA."""
 
@@ -45,6 +58,7 @@ class KimiRMSNormGated(nn.Module):
         super().__init__()
         self.weight = nn.Parameter(torch.ones(hidden_size))
         self.variance_epsilon = eps
+        self.fused_output_gate = False
 
     def forward(self, hidden_states: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
         """Normalize in FP32 and apply a sigmoid gate in the input dtype.
@@ -53,6 +67,9 @@ class KimiRMSNormGated(nn.Module):
             hidden_states: Attention output with per-head channels in the last dimension.
             gate: Output-gate logits applied after RMS normalization.
         """
+        if self.fused_output_gate:
+            return _fla_rms_norm_gated()(hidden_states, gate, self.weight, None,
+                                         activation="sigmoid", eps=self.variance_epsilon)
         input_dtype = hidden_states.dtype
         normalized = hidden_states.float()
         variance = normalized.square().mean(dim=-1, keepdim=True)
@@ -80,7 +97,7 @@ class KimiDeltaAttentionModule(nn.Module):
 
     def __init__(self, *, config: Any = None, module: nn.Module | None = None,
                  backend: str = "eager", conv_backend: str | None = None,
-                 chunk_size: int = 64, input_layout: str = "BSH") -> None:
+                 chunk_size: int = 64, input_layout: str = "BSH", fused_output_gate: bool = False) -> None:
         """Construct local parameters or adopt source weights without renaming them."""
         super().__init__()
         if (config is None) == (module is None):
@@ -97,6 +114,22 @@ class KimiDeltaAttentionModule(nn.Module):
         else:
             self._adopt_source(module)
         self._validate_local_contract()
+        if not isinstance(fused_output_gate, bool):
+            raise ValueError("fused_output_gate must be boolean")
+        if fused_output_gate and isinstance(self.o_norm, KimiRMSNormGated):
+            # Keep the source module's behavior intact while sharing its parameter.
+            norm = KimiRMSNormGated(self.head_v_dim, self.o_norm.variance_epsilon)
+            norm.weight = self.o_norm.weight
+            norm.fused_output_gate = True
+            self.o_norm = norm
+        elif fused_output_gate:
+            # K3 source modules may already own the equivalent FLA layer, including its hooks.
+            if not type(self.o_norm).__module__.startswith("fla."):
+                raise ValueError("fused_output_gate requires KimiRMSNormGated or FLA FusedRMSNormGated")
+            from fla.modules import FusedRMSNormGated  # pylint: disable=import-outside-toplevel
+            if not isinstance(self.o_norm, FusedRMSNormGated) or self.o_norm.activation != "sigmoid":
+                raise ValueError("fused_output_gate requires a sigmoid-gated RMSNorm")
+            _fla_rms_norm_gated()
 
     def _validate_local_contract(self) -> None:
         """Reject unsupported source semantics before running any local kernels."""

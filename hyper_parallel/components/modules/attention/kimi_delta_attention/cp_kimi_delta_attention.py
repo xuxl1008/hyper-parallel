@@ -55,6 +55,10 @@ from hyper_parallel.distributed.context_parallel.collectives import exchange_seq
 from hyper_parallel.distributed.module_binding import ParallelModuleSpec
 from .kimi_delta_attention import KimiDeltaAttentionModule
 from .cp_recursive_doubling import KDAStateRecursiveDoubling
+from .direct_rd import DirectTransport, KDAStateDirectRD
+from .onesided import KDAOneSided, PacketTransport
+from .dual_cp import SegmentedStateExchange, validate_local_schedule
+from .ulysses_pipeline import overlap_kda_inputs
 
 
 class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
@@ -65,7 +69,10 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
                  conv_backend: str | None = None, chunk_size: int = 64, input_layout: str = "BSH",
                  ulysses_degree: int | None = 1, state_cp_method: str = "p2p",
                  allgather_group_size: int = 1, p2p_head_chunks: int = 1,
-                 reuse_cp_state_on_recompute: bool = False) -> None:
+                 reuse_cp_state_on_recompute: bool = False, overlap_ulysses: bool = False,
+                 fused_output_gate: bool = False, local_state_mode: str = "single",
+                 cache_segment_boundary: bool = False, optimize_conv_halo: bool = False,
+                 local_segments: int = 2) -> None:
         """Record scheduling choices; do not construct groups or retain an active invocation."""
         del module_fqn, context
         # Preserve the established post-A2A convolution for the degree=None request.
@@ -74,8 +81,21 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
         if conv_backend is None and not self.convolve_after_exchange:
             conv_backend = "ascendc" if backend == "ascendc" else "eager"
         super().__init__(config=config, module=module,
-                         backend=backend, conv_backend=conv_backend, chunk_size=chunk_size, input_layout=input_layout)
+                         backend=backend, conv_backend=conv_backend, chunk_size=chunk_size, input_layout=input_layout,
+                         fused_output_gate=fused_output_gate)
         self.ulysses_degree = ulysses_degree
+        if state_cp_method == "direct_rd" and backend != "ascendc":
+            raise ValueError("KDA direct_rd requires the Ascend C state backend")
+        if not isinstance(overlap_ulysses, bool) or (overlap_ulysses and (ulysses_degree or 1) <= 1):
+            raise ValueError("overlap_ulysses needs an explicit Ulysses degree greater than one")
+        self.overlap_ulysses = overlap_ulysses
+        validate_local_schedule(local_state_mode, local_segments, state_cp_method, cache_segment_boundary,
+                                reuse_cp_state_on_recompute)
+        self.local_segments = local_segments
+        self._validate_conv_halo(optimize_conv_halo)
+        self.local_state_mode = local_state_mode
+        self.cache_segment_boundary = cache_segment_boundary
+        self.optimize_conv_halo = optimize_conv_halo
         self.state_cp_method = state_cp_method
         self.allgather_group_size = allgather_group_size
         self.p2p_head_chunks = p2p_head_chunks
@@ -89,6 +109,20 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
         self.ulysses_mesh = None
         self.ulysses_rank = 0
         self.ulysses_size, self.state_size = 1, 1
+
+    def _validate_conv_halo(self, optimize_conv_halo: bool) -> None:
+        if not isinstance(optimize_conv_halo, bool) or (
+                optimize_conv_halo and (self.conv_backend != "ascendc" or self.convolve_after_exchange
+                                        or self.overlap_ulysses or not self.use_short_conv)):
+            raise ValueError("optimize_conv_halo requires pre-exchange Ascend C convolution without Ulysses overlap")
+
+    def _resolve_degree(self) -> int:
+        degree = self.cp_size if self.convolve_after_exchange else self.ulysses_degree
+        if (not isinstance(degree, int) or isinstance(degree, bool)) or degree < 1 or self.cp_size % degree:
+            raise ValueError("KDA Ulysses degree must divide CP size")
+        if self.num_heads % degree or self.num_v_heads % degree:
+            raise ValueError("KDA Ulysses degree must divide query and value heads")
+        return degree
 
     def prepare_input(self, hidden_states: torch.Tensor, options: dict) -> tuple:
         """Resolve real document boundaries against this CP rank's physical shard.
@@ -115,12 +149,10 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
             raise ValueError("KDA CP requires CPContext")
         self.cp_context = binding.cp_context
         self.cp_rank, self.cp_size = self.cp_context.rank, self.cp_context.size
-        degree = self.cp_size if self.convolve_after_exchange else self.ulysses_degree
-        if (not isinstance(degree, int) or isinstance(degree, bool)) or degree < 1 or self.cp_size % degree:
-            raise ValueError("KDA Ulysses degree must divide CP size")
-        if self.num_heads % degree or self.num_v_heads % degree:
-            raise ValueError("KDA Ulysses degree must divide query and value heads")
+        degree = self._resolve_degree()
         self.ulysses_size, self.state_size = degree, self.cp_size // degree
+        if self.local_state_mode not in ("single", "dual_cp") and self.state_size == 1:
+            raise ValueError("This mode requires an active KDA state group")
         if self.state_size == 1:
             # Pure U has no state exchange. Preserve the requested convolution position.
             self.ulysses_mesh = self.cp_context.mesh if degree > 1 else None
@@ -134,24 +166,58 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
             self.state_mesh = hybrid["kda_state"]
         self.state_cp = build_kda_state_cp(self.state_mesh, self.state_cp_method, self.allgather_group_size)
         # Bind is collective; a reset-pruned first forward need not be.
-        if self.state_cp_method == "recursive_doubling" and self.state_cp is not None:
+        if self.state_cp_method in ("recursive_doubling", "direct_rd") and self.state_cp is not None:
             self.state_cp.initialize_group()
+
+    def bind_onesided_p2p(self, transport: PacketTransport) -> None:
+        """Use one-sided remote writes on the bound P2P mesh before the first forward.
+
+        Args:
+            transport: Caller-owned provider retained through replay and backward. The layer's
+                p2p_head_chunks controls the number of packets per send.
+        """
+        if self.backend != "ascendc" or self.state_cp_method != "p2p" or self.state_mesh is None:
+            raise ValueError("Bind an Ascend C P2P state group before selecting one-sided communication")
+        self.state_cp = KDAOneSided(self.state_mesh, transport, self.num_v_heads // self.ulysses_size,
+                                    self.p2p_head_chunks)
+
+    def bind_direct_rd(self, transport: DirectTransport | None = None, *, early: bool = False,
+                       shard_group: Any = None, document_routing: bool = False,
+                       direct_endpoints: bool | str = False) -> None:
+        """Attach optional direct RD resources after parallel binding and before training.
+
+        Args:
+            transport: Shared stream-ordered provider using global ranks. None uses batch P2P.
+            early: Offer receive buffers before local compute. Requires a provider.
+            shard_group: Contiguous block in the state group for dense or packed batch-one summaries.
+            document_routing: Bypass summary sharding on packed calls without long cross-block dependencies.
+            direct_endpoints: True for isolated two-rank senders, "all_starts" for all state-only origins.
+        """
+        if not isinstance(self.state_cp, KDAStateDirectRD):
+            raise ValueError("Bind a direct_rd state mesh before binding its resources")
+        if direct_endpoints and self.local_state_mode != "single":
+            raise ValueError("Native endpoint reuse requires local_state_mode='single'")
+        self.state_cp.configure(transport, early=early, shard_group=shard_group,
+                                document_routing=document_routing, direct_endpoints=direct_endpoints,
+                                heads=self.num_v_heads // self.ulysses_size)
 
     def _run_state_backend(self, operands: tuple, info: PackedSequenceInfo | None,
                            a_log: torch.Tensor, dt_bias: torch.Tensor) -> torch.Tensor:
         """Inject states inside backend autograd, reusing the local path at state degree one."""
-        if self.state_size == 1:
+        if self.state_size == 1 and self.local_state_mode == "single":
             return self.run_local_core(operands, info, a_log, dt_bias)
-        size, rank = self.state_size, self.state_mesh.get_local_rank()
         if self.backend == "ascendc":
             # FSDP may expose BF16 compute weights; native gates require FP32, as in the local core.
             return ascendc_state_kda(
                 *operands, a_log=a_log.float(), dt_bias=dt_bias.float(), lower_bound=self.lower_bound,
                 state_cp=self.state_cp, cp_mesh=self.state_mesh, sequence_info=info,
+                local_state_mode=self.local_state_mode, local_segments=self.local_segments,
+                cache_segment_boundary=self.cache_segment_boundary,
                 p2p_head_chunks=self.p2p_head_chunks,
                 reuse_cp_state_on_recompute=self.reuse_cp_state_on_recompute, cache_key=self._cp_entry_key)
         if self.backend != "triton":
             raise NotImplementedError("KDA state CP requires Triton or Ascend C; eager supports local/pure Ulysses")
+        size, rank = self.state_size, self.state_mesh.get_local_rank()
         ranks = self.state_mesh.rank_list
         return triton_state_kda(
             *operands, a_log=a_log.float(), dt_bias=dt_bias.float(), lower_bound=self.lower_bound,
@@ -177,6 +243,9 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
             return self._run_state_backend(operands, info, a_log, dt_bias)
         inputs = tuple(exchange_sequence_heads(tensor, self.ulysses_mesh, split_dim=2, concat_dim=1)
                        for tensor in operands)
+        return self._run_exchanged_core(inputs, info, a_log, dt_bias)
+
+    def _run_exchanged_core(self, inputs, info, a_log, dt_bias):
         heads = self.num_v_heads // self.ulysses_size
         a_log = a_log.reshape(self.num_v_heads).narrow(0, self.ulysses_rank * heads, heads).contiguous()
         dt_bias = dt_bias.reshape(self.num_v_heads, self.head_k_dim).narrow(
@@ -230,6 +299,9 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
             raise RuntimeError("Bind KDA CP resources before forward")
         if not self.training:
             raise NotImplementedError("KDA CP currently supports training only")
+        if self.overlap_ulysses and self.ulysses_mesh is not None and info is None:
+            inputs, output_gate = overlap_kda_inputs(self, hidden_states)
+            return self._run_exchanged_core(inputs, None, self.A_log, self.dt_bias), output_gate
         projected = self.project_inputs(hidden_states)
         if self.convolve_after_exchange:
             gate, beta = self.project_state_gates(hidden_states)
@@ -247,7 +319,8 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
         if self.use_short_conv:
             query, key, value = causal_convolutions_with_halo(
                 (query, key, value), (self.q_conv1d, self.k_conv1d, self.v_conv1d),
-                self.cp_context.mesh, self.cp_rank, self.cp_size, sequence_info=info, backend=self.conv_backend)
+                self.cp_context.mesh, self.cp_rank, self.cp_size, sequence_info=info, backend=self.conv_backend,
+                optimize_halo=self.optimize_conv_halo)
         else:
             query, key, value = (F.silu(tensor) for tensor in (query, key, value))
         gate, beta = self.project_state_gates(hidden_states)
@@ -263,29 +336,34 @@ def _validate_mesh_order(mesh: DeviceMesh) -> None:
         raise ValueError("KDA mesh sequence order must match its communication group order.")
 
 
-def build_kda_state_cp(mesh: DeviceMesh, protocol: str, allgather_group_size: int) -> object | None:
-    """Construct a state-CP executor holding only communication metadata.
-
-    Args:
-        mesh: One-dimensional mesh ordered along the state sequence.
-        protocol: p2p, allgather, alltoallv, grouped_allgather_p2p, or recursive_doubling.
-        allgather_group_size: Consecutive ranks per local gather, only for the grouped protocol.
-
-    Returns:
-        State executor with an invocation-owned cache, or None for the P2P/local path.
-    """
-    if protocol not in ("p2p", "allgather", "alltoallv", "grouped_allgather_p2p", "recursive_doubling"):
+def _validate_state_group(protocol: str, allgather_group_size: int) -> None:
+    if protocol not in ("p2p", "allgather", "alltoallv", "grouped_allgather_p2p", "recursive_doubling", "direct_rd"):
         raise ValueError(f"Unknown KDA state_cp_method: {protocol!r}.")
     if not isinstance(allgather_group_size, int) or isinstance(allgather_group_size, bool) or allgather_group_size < 1:
         raise ValueError("KDA allgather_group_size must be a positive integer.")
     if protocol != "grouped_allgather_p2p" and allgather_group_size != 1:
         raise ValueError("KDA allgather_group_size is only valid for grouped_allgather_p2p.")
+
+
+def build_kda_state_cp(mesh: DeviceMesh, protocol: str, allgather_group_size: int) -> object | None:
+    """Construct a state-CP executor holding only communication metadata.
+
+    Args:
+        mesh: One-dimensional mesh ordered along the state sequence.
+        protocol: p2p, allgather, alltoallv, grouped_allgather_p2p, recursive_doubling or direct_rd.
+        allgather_group_size: Consecutive ranks per local gather, only for the grouped protocol.
+
+    Returns:
+        State executor with an invocation-owned cache, or None for the P2P/local path.
+    """
+    _validate_state_group(protocol, allgather_group_size)
     if protocol == "p2p":
         return None
     ranks = tuple(mesh.rank_list)
     rank, size = mesh.get_local_rank(), mesh.size()
-    if protocol == "recursive_doubling":
-        return KDAStateRecursiveDoubling(mesh.get_group(), rank, ranks) if size > 1 else None
+    if protocol in ("recursive_doubling", "direct_rd"):
+        executor = KDAStateDirectRD if protocol == "direct_rd" else KDAStateRecursiveDoubling
+        return executor(mesh.get_group(), rank, ranks) if size > 1 else None
     if protocol in ("allgather", "alltoallv"):
         _validate_mesh_order(mesh)
         executor = KDAStateAllToAllV if protocol == "alltoallv" else KDAStateAllGather
@@ -377,7 +455,11 @@ class _SparseAllGatherInvocation:
         self.packed_shape = (*state_shape[:-1], state_shape[-2] + state_shape[-1])
 
     def needs_summary(self, forward: bool) -> bool:
-        """Produce a map only when the selected direction has an outgoing edge."""
+        """Produce a map only when the selected direction has an outgoing edge.
+
+        Args:
+            forward: Select the forward or reverse dependency graph.
+        """
         return any(self.plan.send_counts if forward else self.plan.recv_counts)
 
     def exchange_maps(self, packed: torch.Tensor | None, forward: bool, *,
@@ -414,7 +496,12 @@ class _SparseAllGatherInvocation:
         return maps, rank
 
     def forward(self, state: torch.Tensor, matrix: torch.Tensor) -> tuple[torch.Tensor, tuple]:
-        """Merge only the head document's earlier fragments and cache local M."""
+        """Merge only the head document's earlier fragments and cache local M.
+
+        Args:
+            state: Local additive state S.
+            matrix: Forward transition M.
+        """
         validate_kda_state_summary(state, matrix)
         # Triton math is optional for native transport-only users.
         from hyper_parallel.components.functional.kimi_delta_attention_triton import (  # pylint: disable=import-outside-toplevel
@@ -425,7 +512,12 @@ class _SparseAllGatherInvocation:
         return initial, (matrix,)
 
     def backward(self, gradient: torch.Tensor, cache: tuple) -> torch.Tensor:
-        """Send head gradients backward and merge only the tail document's suffix."""
+        """Send head gradients backward and merge only the tail document's suffix.
+
+        Args:
+            gradient: Local additive gradient G.
+            cache: Tuple containing the forward transfer matrix.
+        """
         matrix, = cache
         validate_kda_state_summary(gradient, matrix)
         # Keep the native path free of an optional Triton import.
@@ -1029,10 +1121,34 @@ def _load_state_ops():
     return ops
 
 
+def _direct_exit(exchange, forward):
+    """Check each direction separately, including a cached replay with no outgoing work."""
+    return (isinstance(exchange, _NativeStateExchange) and not isinstance(exchange, SegmentedStateExchange)
+            and exchange.batch_size == 1 and isinstance(exchange.executor, KDAStateDirectRD)
+            and exchange.executor.endpoint_allowed(exchange.plans[not forward])
+            and exchange.needs_summary(forward))
+
+
+def _direct_gradient(ctx, ops, inputs, reception):
+    """Consume the first document's dH0 and keep local scan outputs for the same backward."""
+    gk, qg, kg, weights, grad, dv_local_head = inputs
+    sequences = len(ctx.native_metadata.get("cu_seqlens", (0, 1))) - 1
+    # Dhu emits dH0 only when h0 is present and matches the query dtype.
+    zero = qg.new_zeros((sequences, ctx.exchange.heads, 128, 128))
+    hidden_grad, initial_grad, dv_scan = ops.chunk_gated_delta_rule_bwd_dhu(
+        qg, kg, weights, grad, dv_local_head, ctx.scale, 64,
+        gK=gk, h0=zero, dht=None, use_exp2=True, **ctx.native_metadata)
+    payload = initial_grad[:1].float().contiguous()
+    transfer = ctx.exchange.exchange(ops, payload, reception, False, ctx.suffix)
+    return transfer, (hidden_grad, dv_scan)
+
+
 def _exchange_native_gradient(ctx, ops, inputs, reception):
     """Own G/N production, reset injection and the stock dHT dtype boundary."""
     if ctx.exchange is None:
         return None, None, None
+    if isinstance(ctx.exchange, SegmentedStateExchange):
+        return ctx.exchange.terminal_states(ops, inputs, ctx.scale, reception), None, None
     gk, qg, kg, weights, grad, dv_local_head = inputs
     maps = None
     if ctx.exchange.needs_summary(False):
@@ -1082,13 +1198,24 @@ class _AscendCKDAState(torch.autograd.Function):
         reception = None if exchange is None else exchange.receive(query, True)
         prepared = prepare_kda_native(inputs, scale, lower_bound, metadata)
         initial = send_handle = outgoing = head = suffix = None
-        if exchange is not None:
+        finish_options = {}
+        if isinstance(exchange, SegmentedStateExchange) and not exchange.backward_only:
+            initial = exchange.initial_states(ops, prepared, reception)
+        elif exchange is not None:
             tail, head, prefix, suffix = _native_ag_intervals(
                 exchange.info, exchange.local_length, exchange.rank, exchange.size)
             if exchange.batch_size > 1:
                 tail = head = metadata["cu_seqlens"]
             maps = None
-            if exchange.needs_summary(True):
+            if _direct_exit(exchange, True):
+                hidden, values, final = ops.chunk_fwd_h(
+                    prepared.kg, prepared.w, prepared.u, gk=prepared.gk, initial_state=None,
+                    output_final_state=True, use_exp2=True, **metadata)
+                # Only the last fragment can continue past the local cut.
+                maps = final[-1:].float().contiguous()
+                finish_options["local_scan"] = (hidden, values)
+                del final
+            elif exchange.needs_summary(True):
                 maps = ops.pre_process_fwd_kernel_merged(
                     prepared.kg, prepared.w, prepared.u, gk=prepared.gk, cu_seqlens=tail)
             initial, send_handle, outgoing = exchange.exchange(ops, maps, reception, True, prefix)
@@ -1097,7 +1224,7 @@ class _AscendCKDAState(torch.autograd.Function):
                 initial = exchange.info.first_state(initial)
         output = finish_kda_native_forward(
             ctx, inputs, prepared, initial, scale, lower_bound, metadata,
-            compress_entry=exchange is not None and exchange.info is not None)
+            compress_entry=exchange is not None and exchange.info is not None, **finish_options)
         if send_handle is not None:
             send_handle.wait()
         del outgoing
@@ -1120,14 +1247,40 @@ class _AscendCKDAState(torch.autograd.Function):
         saved = restore_kda_native_backward(ctx, saved)
         gk, weights, qg, kg = saved[4], saved[7], saved[9], saved[10]
         grad, d_aqk, dv_local_head, dq_raw = prepare_kda_native_backward(ctx, saved, grad_output)
-        terminal, send_handle, outgoing = _exchange_native_gradient(
-            ctx, ops, (gk, qg, kg, weights, grad, dv_local_head), reception)
+        operands = (gk, qg, kg, weights, grad, dv_local_head)
+        finish_options = {}
+        if _direct_exit(ctx.exchange, False):
+            transfer, finish_options["local_scan"] = _direct_gradient(ctx, ops, operands, reception)
+            terminal, send_handle, outgoing = transfer
+        else:
+            terminal, send_handle, outgoing = _exchange_native_gradient(ctx, ops, operands, reception)
         del reception
-        gradients = finish_kda_native_backward(ctx, saved, grad, d_aqk, dv_local_head, dq_raw, terminal)
+        gradients = finish_kda_native_backward(ctx, saved, grad, d_aqk, dv_local_head, dq_raw, terminal,
+                                                **finish_options)
         if send_handle is not None:
             send_handle.wait()
         del outgoing
         return (*gradients, None, None, None, None)
+
+
+def _check_native_inputs(query, key, value, gate, beta, sequence_info):
+    if query.device.type != "npu" or query.dtype != torch.bfloat16:
+        raise ValueError("Native KDA state CP requires BF16 NPU inputs.")
+    if query.ndim != 4 or query.shape[0] < 1 or query.shape[-1] != 128:
+        raise ValueError("Native KDA state CP requires [B,T,H,128] inputs.")
+    if sequence_info is not None and query.shape[0] != 1:
+        raise ValueError("Packed native KDA state CP requires physical batch size 1.")
+    if any(tensor.shape != query.shape for tensor in (key, value, gate)) or beta.shape != query.shape[:-1]:
+        raise ValueError("Native KDA state CP requires matching Q/K/V/gate heads and beta [B,T,H].")
+
+
+def _native_packets(state_cp, batch, p2p_head_chunks):
+    if isinstance(state_cp, KDAOneSided):
+        if batch != 1 or state_cp.packets != p2p_head_chunks:
+            raise ValueError("One-sided KDA requires batch one and its bound packet count")
+        # Packetization belongs to the provider. NativeStateExchange only drives the directional plan.
+        return 1
+    return p2p_head_chunks
 
 
 def ascendc_state_kda(
@@ -1136,6 +1289,7 @@ def ascendc_state_kda(
     dt_bias: torch.Tensor, state_cp: Any, cp_mesh: Any, sequence_info: Any = None,
     scale: float | None = None, lower_bound: float = -5.0,
     p2p_head_chunks: int = 1, reuse_cp_state_on_recompute: bool = False, cache_key: object = None,
+    local_state_mode: str = "single", cache_segment_boundary: bool = False, local_segments: int = 2,
 ) -> torch.Tensor:
     """Run native KDA with P2P, AllGather, grouped AllGather/P2P, or RD.
 
@@ -1155,6 +1309,9 @@ def ascendc_state_kda(
         p2p_head_chunks: Number of state packets for ordinary P2P; keeps Prepare and summaries unsplit.
         reuse_cp_state_on_recompute: Reuse this forward entry during a HyperParallel checkpoint replay.
         cache_key: Stable caller identity; direct callers otherwise follow invocation order.
+        local_state_mode: Single, dual_cp, two_segments or split_backward on dense direct RD.
+        local_segments: Chunk-aligned local window count for dual_cp.
+        cache_segment_boundary: Also save the internal window entries on checkpoint replay.
 
     Returns:
         Output with the query shape. Uses the unmodified native stage APIs:
@@ -1162,23 +1319,30 @@ def ascendc_state_kda(
         Prepared gates, communicated states and summary apply remain FP32.
         These ABI conversions introduce rounding relative to FP32-input kernels.
     """
-    if query.device.type != "npu" or query.dtype != torch.bfloat16:
-        raise ValueError("Native KDA state CP requires BF16 NPU inputs.")
-    if query.ndim != 4 or query.shape[0] < 1 or query.shape[-1] != 128:
-        raise ValueError("Native KDA state CP requires [B,T,H,128] inputs.")
-    if sequence_info is not None and query.shape[0] != 1:
-        raise ValueError("Packed native KDA state CP requires physical batch size 1.")
-    if any(tensor.shape != query.shape for tensor in (key, value, gate)) or beta.shape != query.shape[:-1]:
-        raise ValueError("Native KDA state CP requires matching Q/K/V/gate heads and beta [B,T,H].")
+    _check_native_inputs(query, key, value, gate, beta, sequence_info)
     batch, tokens = query.shape[:2]
     offsets = None if sequence_info is None else sequence_info.local_offsets
     if batch > 1:
         offsets = tuple(index * tokens for index in range(batch + 1))
-    metadata = local_chunk_metadata(offsets, batch * tokens)
     scale = query.shape[-1] ** -0.5 if scale is None else float(scale)
-    exchange = _NativeStateExchange(cp_mesh, state_cp, sequence_info, tokens, query.shape[2],
-                                    p2p_head_chunks, reuse_cp_state_on_recompute=reuse_cp_state_on_recompute,
-                                    cache_key=cache_key, algorithm="kda", batch_size=batch)
+    if local_segments != 2 and local_state_mode != "dual_cp":
+        raise ValueError("Only dual_cp accepts a variable segment count")
+    if local_state_mode in ("dual_cp", "two_segments", "split_backward"):
+        if batch != 1 or sequence_info is not None or p2p_head_chunks != 1:
+            raise ValueError("Local KDA segments require a dense single sequence without P2P packets")
+        exchange = SegmentedStateExchange(cp_mesh, state_cp, tokens, query.shape[2],
+                                          reuse=reuse_cp_state_on_recompute, cache_key=cache_key,
+                                          cache_boundary=cache_segment_boundary,
+                                          backward_only=local_state_mode == "split_backward", segments=local_segments)
+        offsets = None if exchange.backward_only else tuple(range(0, tokens + 1, exchange.window))
+    else:
+        if local_state_mode != "single" or cache_segment_boundary:
+            raise ValueError("Invalid local_state_mode or missing two_segments for boundary caching")
+        p2p_head_chunks = _native_packets(state_cp, batch, p2p_head_chunks)
+        exchange = _NativeStateExchange(cp_mesh, state_cp, sequence_info, tokens, query.shape[2],
+                                        p2p_head_chunks, reuse_cp_state_on_recompute=reuse_cp_state_on_recompute,
+                                        cache_key=cache_key, algorithm="kda", batch_size=batch)
+    metadata = local_chunk_metadata(offsets, batch * tokens)
     # Local packing preserves the state mesh: every sample still follows its
     # own cross-rank chain. Parameters retain their original head dimensions.
     inputs = tuple(tensor.reshape(1, batch * tokens, *tensor.shape[2:]).contiguous()

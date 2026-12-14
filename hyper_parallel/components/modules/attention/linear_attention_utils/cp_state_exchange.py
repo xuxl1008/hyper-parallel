@@ -47,11 +47,20 @@ class _CPEntryCache:
         return None if value is None else value.detach().clone()
 
     def save(self, signature: tuple, entry: torch.Tensor | tuple | None) -> None:
-        """Own a snapshot rather than a view of a receive or packed-state buffer."""
+        """Own a snapshot rather than a view of a receive or packed-state buffer.
+
+        Args:
+            signature: Identity of this layer invocation and layout.
+            entry: Local state or tuple of window entries.
+        """
         self.entries.append((signature, self._snapshot(entry)))
 
     def pop(self, signature: tuple) -> torch.Tensor | tuple | None:
-        """Reject missing or reordered replay before issuing any state communication."""
+        """Reject missing or reordered replay before issuing any state communication.
+
+        Args:
+            signature: Expected layer and layout in replay order.
+        """
         if not self.entries:
             raise RuntimeError(
                 "CP entry cache is missing for checkpoint replay; repeated replay after "
@@ -71,6 +80,9 @@ def bind_cp_recompute_cache(enabled: bool) -> tuple[Any, bool]:
 
     The checkpoint scope owns cleanup, including exceptional or discarded graphs.
     Backends supply their own immutable signature and tensor-only payload.
+
+    Args:
+        enabled: Whether the current layer allows reuse.
     """
     state = get_recompute_state() if enabled else None
     if state is None:
@@ -96,14 +108,25 @@ class NativeStateAllGather:
         self.group, self.rank, self.size = group, rank, size
 
     def gather_packed(self, packed: torch.Tensor) -> torch.Tensor:
-        """Gather [B,H,128,256] maps while preserving the independent sample axis."""
+        """Gather [B,H,128,256] maps while preserving the independent sample axis.
+
+        Args:
+            packed: Contiguous local state and transition.
+        """
         output = packed.new_empty((self.size * packed.shape[0], *packed.shape[1:]))
         dist.all_gather_into_tensor(output, packed, group=self.group)
         return output.reshape(self.size, *packed.shape)
 
 
 def native_state_intervals(info: Any, tokens: int, rank: int, size: int) -> tuple:
-    """Return tail/head windows and document-bounded exclusive scan lengths."""
+    """Return tail/head windows and document-bounded exclusive scan lengths.
+
+    Args:
+        info: Optional packed document metadata.
+        tokens: Number of local tokens.
+        rank: Chronological state rank.
+        size: State group size.
+    """
     if info is None:
         return (0, tokens), (0, tokens), rank, size - rank - 1
     first_rank = (info.start - info.preceding_sample_tokens) // tokens
@@ -144,14 +167,15 @@ class NativeStateExchange:
         self._entry_cache = self._cache_signature = self._replay_entry = None
         self.local_transition = None
         self._state_device = None
-        self.rank = mesh.get_local_rank()
-        self.size = mesh.size()
-        self.ranks = tuple(mesh.rank_list)
-        self.group = mesh.get_group()
+        # A pure Ulysses rank can own several local windows without a state group.
+        self.rank = mesh.get_local_rank() if mesh is not None else 0
+        self.size = mesh.size() if mesh is not None else 1
+        self.ranks = tuple(mesh.rank_list) if mesh is not None else (0,)
+        self.group = mesh.get_group() if mesh is not None else None
         self.width = getattr(executor, "width", self.size) if executor is not None else 1
         self.block, self.local = divmod(self.rank, self.width)
         self.owner = self.block * self.width + self.width - 1
-        self.is_rd = getattr(executor, "protocol", None) == "recursive_doubling"
+        self.is_rd = getattr(executor, "protocol", None) in ("recursive_doubling", "onesided_chain")
         self.head_ranges = self._packet_ranges(p2p_head_chunks)
         self.sparse = None
         if getattr(executor, "protocol", None) == "alltoallv" and info is not None:
@@ -215,6 +239,10 @@ class NativeStateExchange:
         self._state_device = reference.device
         if forward and self._bind_checkpoint_entry(reference):
             return None, None
+        prepare = getattr(self.executor, "prepare_receives", None) if self.is_rd else None
+        if prepare is not None:
+            shape = (self.batch_size, self.heads, 128, 128)
+            return None, prepare(self.plans[not forward], shape, not forward)
         if self.is_rd or self.width == self.size:
             return None, None
         incoming = reference.new_zeros((self.batch_size, self.heads, 128, 128), dtype=torch.float32)
@@ -274,7 +302,7 @@ class NativeStateExchange:
 
         Args:
             ops: Native summary-merge operations for AllGather.
-            packed: Local S/M or G/N, absent when no exit consumes it.
+            packed: Local S/M or G/N, a direct state-only exit, or None when no exit consumes it.
             reception: Input state and a previously posted packet with its receive handle.
             forward: Select the chronological communication direction.
             count: Number of maps in the relevant AllGather prefix or suffix.
@@ -290,13 +318,22 @@ class NativeStateExchange:
             self._entry_cache = self._cache_signature = None
         return result
 
+    def _exchange_rd(self, packed, reception, forward):
+        state_shape = (self.batch_size, self.heads, 128, 128)
+        state_only = getattr(self.executor, "direct_endpoints", False) and (
+            packed is not None and packed.shape == state_shape)
+        maps = packed
+        if packed is not None and not state_only:
+            maps = packed.reshape(self.batch_size, self.heads, 128, 256)
+        options = {"pending": reception[1]} if reception is not None and reception[1] is not None else {}
+        result = self.executor.scan_affine(maps, self.plans[not forward], state_shape, reverse=not forward,
+                                           **options)
+        return result, None, None
+
     def _exchange_uncached(self, ops, packed, reception, forward, count):
         """Execute the existing state protocol, including every ordinary backward."""
         if self.is_rd:
-            state_shape = (self.batch_size, self.heads, 128, 128)
-            maps = None if packed is None else packed.reshape(self.batch_size, self.heads, 128, 256)
-            result = self.executor.scan_affine(maps, self.plans[not forward], state_shape, reverse=not forward)
-            return result, None, None
+            return self._exchange_rd(packed, reception, forward)
         if self.sparse is not None:
             if not self.sparse.plan.active:
                 return None, None, None

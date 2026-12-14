@@ -30,14 +30,32 @@ from hyper_parallel.components.modules.attention.linear_attention_utils.parallel
 )
 from hyper_parallel.components.modules.attention.linear_attention_utils.layer_adapter import validate_backend_options
 from hyper_parallel.models.replacement import module_replacement
+from .dual_cp import validate_local_schedule
 from .kimi_delta_attention import KimiDeltaAttentionModule
+
+
+def _validate_schedule_options(options: Any, cp: int, degree: int, protocol: str) -> None:
+    mode = options.get("local_state_mode", "single")
+    validate_local_schedule(mode, options.get("local_segments", 2), protocol,
+                            options.get("cache_segment_boundary", False),
+                            options.get("reuse_cp_state_on_recompute", False))
+    if mode != "single" and (cp <= 1 or (cp <= degree and mode != "dual_cp")):
+        raise ValueError("Invalid local_state_mode or missing active direct_rd state group")
+    if options.get("optimize_conv_halo") and cp <= 1:
+        raise ValueError("optimize_conv_halo requires context parallelism")
+    overlap = options.get("overlap_ulysses", False)
+    if not isinstance(overlap, bool) or (overlap and (degree <= 1 or options.get("ulysses_degree") is None)):
+        raise ValueError("overlap_ulysses must be boolean and needs an explicit degree greater than one")
 
 
 def _validate_kda_state_protocol(options: Any, cp: int, degree: int, backend: str) -> None:
     """Keep state protocol qualifications separate from layout validation."""
     protocol = options.get("state_cp_method", "p2p")
-    if protocol not in ("p2p", "allgather", "alltoallv", "grouped_allgather_p2p", "recursive_doubling"):
+    if protocol not in ("p2p", "allgather", "alltoallv", "grouped_allgather_p2p", "recursive_doubling", "direct_rd"):
         raise ValueError("Unknown KDA state_cp_method")
+    if protocol == "direct_rd" and backend != "ascendc":
+        raise ValueError("KDA direct_rd requires the Ascend C state backend")
+    _validate_schedule_options(options, cp, degree, protocol)
     group = options.get("allgather_group_size", 1)
     if (not isinstance(group, int) or isinstance(group, bool)) or group < 1 or (cp > 1 and (cp // degree) % group):
         raise ValueError("allgather_group_size must divide state CP size")
@@ -102,12 +120,16 @@ def _build_local(
     input_layout: str = "BSH", ulysses_degree: int | None = 1,
     state_cp_method: str = "p2p", allgather_group_size: int = 1,
     p2p_head_chunks: int = 1, reuse_cp_state_on_recompute: bool = False,
+    overlap_ulysses: bool = False, fused_output_gate: bool = False, local_state_mode: str = "single",
+    cache_segment_boundary: bool = False, optimize_conv_halo: bool = False, local_segments: int = 2,
 ) -> nn.Module:
     """Keep CP selection in the family request, outside the standalone algorithm."""
     del module_fqn, context, ulysses_degree, state_cp_method, allgather_group_size
-    del p2p_head_chunks, reuse_cp_state_on_recompute
+    del p2p_head_chunks, reuse_cp_state_on_recompute, overlap_ulysses
+    del local_state_mode, cache_segment_boundary, optimize_conv_halo, local_segments
     return KimiDeltaAttentionModule(config=config, module=module, backend=backend, conv_backend=conv_backend,
-                                     chunk_size=chunk_size, input_layout=input_layout)
+                                    chunk_size=chunk_size, input_layout=input_layout,
+                                    fused_output_gate=fused_output_gate)
 
 
 # Public factories follow the ModuleFamily class-style naming convention.
@@ -118,6 +140,8 @@ def KimiDeltaAttention(  # pylint: disable=invalid-name
     chunk_size: int = 64, input_layout: str = "BSH", ulysses_degree: int | None = 1,
     state_cp_method: str = "p2p", allgather_group_size: int = 1,
     p2p_head_chunks: int = 1, reuse_cp_state_on_recompute: bool = False,
+    overlap_ulysses: bool = False, fused_output_gate: bool = False, local_state_mode: str = "single",
+    cache_segment_boundary: bool = False, optimize_conv_halo: bool = False, local_segments: int = 2,
     hidden_size: int | None = None, num_heads: int = 32, num_v_heads: int | None = None,
     head_k_dim: int = 128, head_v_dim: int = 128, conv_kernel_size: int = 4,
     gate_lower_bound: float = -5.0, use_full_rank_gate: bool = True, rms_norm_eps: float = 1e-6,
@@ -136,7 +160,14 @@ def KimiDeltaAttention(  # pylint: disable=invalid-name
         chunk_size: Local chunk length; fused implementations require 64.
         input_layout: BSH or TH, determining the external token shard axis.
         ulysses_degree: Head-exchange degree; None selects pure Ulysses scheduling.
-        state_cp_method: Ordered state exchange: p2p, allgather, alltoallv, grouped_allgather_p2p or recursive_doubling.
+        state_cp_method: State exchange including recursive_doubling and Ascend C direct_rd.
+        fused_output_gate: Select the optional FLA sigmoid-gated RMSNorm for KimiRMSNormGated.
+        local_state_mode: Single, dual_cp, two_segments or split_backward for dense direct RD.
+        local_segments: Number of windows for dual_cp after optional Ulysses redistribution.
+        cache_segment_boundary: Save all internal window entries in addition to the external rank entry.
+        optimize_conv_halo: Accumulate Ascend C convolution boundary gradients on the affected tokens.
+        overlap_ulysses: Pair dense input exchanges with projections and full first-order backward.
+            Packed inputs keep their original document-aware scheduling.
         allgather_group_size: Contiguous state-group width for grouped_allgather_p2p.
         p2p_head_chunks: Head packets for Ascend C state P2P; does not split local kernel production.
         reuse_cp_state_on_recompute: Retain the CP entry and required backward transfers
@@ -163,7 +194,10 @@ def KimiDeltaAttention(  # pylint: disable=invalid-name
                         context=context, mesh=mesh, backend=backend, conv_backend=conv_backend,
                         chunk_size=chunk_size, input_layout=input_layout, ulysses_degree=ulysses_degree,
                         state_cp_method=state_cp_method, allgather_group_size=allgather_group_size,
-                        p2p_head_chunks=p2p_head_chunks, reuse_cp_state_on_recompute=reuse_cp_state_on_recompute)
+                        p2p_head_chunks=p2p_head_chunks, reuse_cp_state_on_recompute=reuse_cp_state_on_recompute,
+                        overlap_ulysses=overlap_ulysses, fused_output_gate=fused_output_gate,
+                        local_state_mode=local_state_mode, cache_segment_boundary=cache_segment_boundary,
+                        optimize_conv_halo=optimize_conv_halo, local_segments=local_segments)
 
 
 register_module_family(ModuleFamily(

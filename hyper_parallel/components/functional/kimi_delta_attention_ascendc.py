@@ -166,7 +166,8 @@ def ascendc_chunk_kda(
 def finish_kda_native_forward(ctx: Any, inputs: tuple[torch.Tensor, ...], prepared: KDANativePrepared,
                               initial: torch.Tensor | None, scale: float, lower_bound: float,
                               metadata: dict, *, compress_entry: bool = False,
-                              local_scan: tuple[torch.Tensor, torch.Tensor] | None = None) -> torch.Tensor:
+                              local_scan: tuple[torch.Tensor, torch.Tensor] | None = None,
+                              transition: torch.Tensor | None = None) -> torch.Tensor:
     """Apply the incoming state, finalize outputs and retain the inputs for backward recomputation.
 
     Args:
@@ -180,6 +181,7 @@ def finish_kda_native_forward(ctx: Any, inputs: tuple[torch.Tensor, ...], prepar
         compress_entry: Keep only the first external entry for a contiguous packed CP interval.
             Dense batches packed locally require all sample entries and leave this false.
         local_scan: Hidden states and updated values from an already executed zero-entry scan.
+        transition: Optional CP reverse map. Only the CP caller consumes this additional saved tensor.
     """
     ops = load_kda_native_ops()
     _, _, value, gate, _, a_log, dt_bias = inputs
@@ -198,7 +200,8 @@ def finish_kda_native_forward(ctx: Any, inputs: tuple[torch.Tensor, ...], prepar
     # fragment. Locally packed dense samples can each inherit a nonzero state.
     ctx.initial_count = initial.shape[0] if compress_entry and initial is not None else 0
     entry = initial[:1].clone() if ctx.initial_count > 1 else initial
-    ctx.save_for_backward(value, gate, a_log, dt_bias, *prepared, entry)
+    extra = () if transition is None else (transition,)
+    ctx.save_for_backward(value, gate, a_log, dt_bias, *prepared, entry, *extra)
     ctx.dtypes = tuple(tensor.dtype for tensor in inputs)
     ctx.scale, ctx.lower_bound, ctx.native_metadata = scale, lower_bound, metadata
     return output

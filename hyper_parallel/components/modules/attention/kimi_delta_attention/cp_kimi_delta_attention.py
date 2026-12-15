@@ -169,21 +169,26 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
         if self.state_cp_method in ("recursive_doubling", "direct_rd") and self.state_cp is not None:
             self.state_cp.initialize_group()
 
-    def bind_onesided_p2p(self, transport: PacketTransport) -> None:
+    def bind_onesided_p2p(self, transport: PacketTransport, *, summary_mode: str = "native") -> None:
         """Use one-sided remote writes on the bound P2P mesh before the first forward.
 
         Args:
             transport: Caller-owned provider retained through replay and backward. The layer's
                 p2p_head_chunks controls the number of packets per send.
+            summary_mode: Use native summaries or single-segment scans with a saved reverse map.
+                The experimental scan schedule changes rounding and requires batch one.
         """
         if self.backend != "ascendc" or self.state_cp_method != "p2p" or self.state_mesh is None:
             raise ValueError("Bind an Ascend C P2P state group before selecting one-sided communication")
+        if summary_mode == "scan" and self.local_state_mode != "single":
+            raise ValueError("One-sided scan summaries require local_state_mode='single'")
         self.state_cp = KDAOneSided(self.state_mesh, transport, self.num_v_heads // self.ulysses_size,
-                                    self.p2p_head_chunks)
+                                    self.p2p_head_chunks, summary_mode=summary_mode)
 
     def bind_direct_rd(self, transport: DirectTransport | None = None, *, early: bool = False,
                        shard_group: Any = None, document_routing: bool = False,
-                       direct_endpoints: bool | str = False, summary_mode: str = "native") -> None:
+                       direct_endpoints: bool | str = False, summary_mode: str = "native",
+                       parallel_prefix: bool = False, prefix_stream: Any = None) -> None:
         """Attach optional direct RD resources after parallel binding and before training.
 
         Args:
@@ -195,6 +200,10 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
             summary_mode: The default "native" uses the existing summary kernels. The experimental "scan"
                 mode uses Ascend C recurrences for batch one, single-segment calls. It changes rounding
                 and saves one FP32 transition per interior span. Larger batches keep native summaries.
+            parallel_prefix: Opt into a tree of local affine prefixes within each summary shard group.
+                Changes the order of floating-point operations. Flat document routes stay unchanged.
+            prefix_stream: Optional caller-owned NPU stream to overlap that tree with inter-group RD.
+                Keep it alive through backward. Communication stays on the calling stream.
         """
         if not isinstance(self.state_cp, KDAStateDirectRD):
             raise ValueError("Bind a direct_rd state mesh before binding its resources")
@@ -204,7 +213,8 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
             raise ValueError("Endpoint reuse and scan summaries require local_state_mode='single'")
         self.state_cp.configure(transport, early=early, shard_group=shard_group,
                                 document_routing=document_routing, direct_endpoints=direct_endpoints,
-                                heads=self.num_v_heads // self.ulysses_size, summary_mode=summary_mode)
+                                heads=self.num_v_heads // self.ulysses_size, summary_mode=summary_mode,
+                                parallel_prefix=parallel_prefix, prefix_stream=prefix_stream)
 
     def _run_state_backend(self, operands: tuple, info: PackedSequenceInfo | None,
                            a_log: torch.Tensor, dt_bias: torch.Tensor) -> torch.Tensor:
@@ -1127,9 +1137,9 @@ def _load_state_ops():
 
 
 def _scan_summaries(exchange):
-    """Only the Direct RD single-segment B=1 schedule has a validated scan implementation."""
+    """The packetized chain and Direct RD share the single-segment B=1 scan schedule."""
     return (isinstance(exchange, _NativeStateExchange) and not isinstance(exchange, SegmentedStateExchange)
-            and exchange.batch_size == 1 and isinstance(exchange.executor, KDAStateDirectRD)
+            and exchange.batch_size == 1 and isinstance(exchange.executor, (KDAStateDirectRD, KDAOneSided))
             and exchange.algorithm == "kda:scan")
 
 
@@ -1171,8 +1181,9 @@ def _reset_tail_map(exchange, ops, prepared, metadata, tail):
     """After an internal reset the last document has zero entry, independent of incoming H."""
     begin, end = tail
     operands = prepared.kg, prepared.w, prepared.u, prepared.gk
-    # A large contiguous slice copies four tensors. Reuse full packed inputs for long fragments.
-    if 2 * (end - begin) <= exchange.local_length:
+    # At an even split FwdH is cheaper on the original packed inputs than after four copies.
+    # The backward Dhu scan has a different crossover and still slices at equality.
+    if 2 * (end - begin) < exchange.local_length:
         operands = tuple(x[:, :, begin:].contiguous() for x in operands)
         metadata = local_chunk_metadata((0, end - begin), end - begin)
     kg, weights, values, gates = operands
@@ -1424,7 +1435,8 @@ def ascendc_state_kda(
         if local_state_mode != "single" or cache_segment_boundary:
             raise ValueError("Invalid local_state_mode or missing two_segments for boundary caching")
         p2p_head_chunks = _native_packets(state_cp, batch, p2p_head_chunks)
-        scan = batch == 1 and isinstance(state_cp, KDAStateDirectRD) and state_cp.summary_mode == "scan"
+        scan = (batch == 1 and isinstance(state_cp, (KDAStateDirectRD, KDAOneSided))
+                and state_cp.summary_mode == "scan")
         exchange = _NativeStateExchange(cp_mesh, state_cp, sequence_info, tokens, query.shape[2],
                                         p2p_head_chunks, reuse_cp_state_on_recompute=reuse_cp_state_on_recompute,
                                         cache_key=cache_key, algorithm="kda:scan" if scan else "kda",

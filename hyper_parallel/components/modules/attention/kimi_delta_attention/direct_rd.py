@@ -113,6 +113,34 @@ def _compose(later: torch.Tensor, earlier: torch.Tensor) -> torch.Tensor:
     return result
 
 
+def _local_prefix(maps, plan, first, exits):
+    """Compose the exclusive maps inside a block, in the direction of the current scan."""
+    prefix = maps[:-1]
+    if len(plan.offsets) > 2:
+        # An inactive edge starts the next rank at zero. An internal reset
+        # retains only the tail's constant term, even for a full native map.
+        prefix = prefix.clone()
+        for index, active in enumerate(exits):
+            if not active:
+                prefix[index].zero_()
+            elif not plan.is_transfer_active(first + index):
+                prefix[index, ..., maps.size(-2):].zero_()
+    distance = 1
+    while distance < len(prefix):
+        suffix = _compose(prefix[distance:], prefix[:-distance])
+        prefix = torch.cat((prefix[:distance], suffix))
+        distance *= 2
+    return prefix
+
+
+def _apply_prefix(prefix, entry):
+    """Resolve all local entries once the external block entry is available."""
+    if entry is not None:
+        return torch.cat((entry, _compose(prefix, entry)))
+    states = prefix[..., :prefix.size(-2)]
+    return torch.cat((torch.zeros_like(states[:1]), states))
+
+
 def _shard_exchange(data: torch.Tensor, group: Any) -> torch.Tensor:
     output = torch.empty_like(data, memory_format=torch.contiguous_format)
     dist.all_to_all_single(output, data.contiguous(), group=group)
@@ -158,10 +186,12 @@ class KDAStateDirectRD(KDAStateRecursiveDoubling):
         self.document_routing = False
         self.direct_endpoints = False
         self.summary_mode = "native"
+        self.parallel_prefix = False
+        self.prefix_stream = None
 
     def configure(self, transport: DirectTransport | None, *, early: bool, shard_group: Any, heads: int,
                   document_routing: bool = False, direct_endpoints: bool | str = False,
-                  summary_mode: str = "native") -> None:
+                  summary_mode: str = "native", parallel_prefix: bool = False, prefix_stream: Any = None) -> None:
         """Bind precreated resources before the first forward.
 
         Args:
@@ -172,11 +202,18 @@ class KDAStateDirectRD(KDAStateRecursiveDoubling):
             document_routing: Choose flat or sharded execution from the global document cuts.
             direct_endpoints: Reuse a single-edge native exit, or select "all_starts" for state-only fan-out.
             summary_mode: Use native maps or the experimental single-sequence "scan" schedule.
+            parallel_prefix: Use ordered doubling within a sharded block instead of a serial scan.
+            prefix_stream: Optional caller-owned stream for local prefix computation during outer RD.
         """
         if not isinstance(early, bool) or (early and transport is None):
             raise ValueError("Early receive publication requires a direct transport")
         if summary_mode not in ("native", "scan"):
             raise ValueError("Expected summary_mode='native' or 'scan'")
+        if not isinstance(parallel_prefix, bool) or (parallel_prefix and shard_group is None):
+            raise ValueError("parallel_prefix requires a boolean flag and a shard_group when enabled")
+        if prefix_stream is not None and (not parallel_prefix or getattr(prefix_stream, "device", None) != self.device
+                                          or not callable(getattr(prefix_stream, "wait_stream", None))):
+            raise ValueError("prefix_stream requires parallel_prefix and a stream on the state device")
         if not isinstance(document_routing, bool) or (
                 not isinstance(direct_endpoints, bool) and direct_endpoints != "all_starts"):
             raise ValueError("Routing switches require booleans or direct_endpoints='all_starts'")
@@ -196,6 +233,7 @@ class KDAStateDirectRD(KDAStateRecursiveDoubling):
         self.transport, self.early = transport, early
         self.document_routing, self.direct_endpoints = document_routing, direct_endpoints
         self.summary_mode = summary_mode
+        self.parallel_prefix, self.prefix_stream = parallel_prefix, prefix_stream
 
     def active_width(self, plan: RDResetPlan) -> int:
         """Return the selected group width without changing shared executor state.
@@ -307,6 +345,22 @@ class KDAStateDirectRD(KDAStateRecursiveDoubling):
             total = _compose(total[1::2], total[::2])
         return total
 
+    def _parallel_states(self, maps, plan, first, exits, total, route, pending):
+        """Keep the transport on its bound stream and overlap only independent local arithmetic."""
+        stream = self.prefix_stream
+        if stream is None or not route[0]:
+            entry = self._prefix(total, route, pending)
+            return _apply_prefix(_local_prefix(maps, plan, first, exits), entry)
+        current = torch.npu.current_stream(self.device)
+        stream.wait_stream(current)
+        with torch.npu.stream(stream):
+            maps.record_stream(stream)
+            prefix = _local_prefix(maps, plan, first, exits)
+        entry = self._prefix(total, route, pending)
+        current.wait_stream(stream)
+        prefix.record_stream(current)
+        return _apply_prefix(prefix, entry)
+
     def _sharded(self, packed, route, shape, reverse, pending, plan):
         width = self.shard_size
         heads = shape[1] // width
@@ -322,6 +376,10 @@ class KDAStateDirectRD(KDAStateRecursiveDoubling):
         if reverse:
             maps = maps.flip(0)
         total = self._block_exit(maps, route[0], plan, first)
+        if self.parallel_prefix:
+            states = self._parallel_states(maps, plan, first, exits, total, route, pending)
+            ordered = states.flip(0) if reverse else states
+            return _shard_exchange(ordered, self.shard_group).view(shape)
         entry = self._prefix(total, route, pending)
         zero = maps.new_zeros((heads, 128, 128))
         states = [zero if entry is None else entry[0]]

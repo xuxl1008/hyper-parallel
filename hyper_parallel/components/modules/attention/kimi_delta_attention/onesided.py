@@ -64,15 +64,28 @@ class KDAOneSided(KDAStateRecursiveDoubling):
 
     protocol = "onesided_chain"
 
-    def __init__(self, mesh: Any, transport: PacketTransport, heads: int, packets: int) -> None:
+    def __init__(self, mesh: Any, transport: PacketTransport, heads: int, packets: int, *,
+                 summary_mode: str = "native") -> None:
         """Bind a shared transport and validate equal-width head packets before training."""
         if not isinstance(packets, int) or isinstance(packets, bool) or not 1 <= packets <= 8 or heads % packets:
             raise ValueError("One-sided KDA requires 1 to 8 packets dividing the local head count")
+        if summary_mode not in ("native", "scan"):
+            raise ValueError("Expected summary_mode='native' or 'scan'")
         super().__init__(mesh.get_group(), mesh.get_local_rank(), tuple(mesh.rank_list))
         transport.validate(self.exchange.peers, self.device)
         self.transport = transport
         self.packets = packets
         self.heads = heads
+        self.summary_mode = summary_mode
+        self.direct_endpoints = summary_mode == "scan"
+
+    def endpoint_allowed(self, plan: RDResetPlan) -> bool:
+        """Accept a state-only packet at a document origin, including an internal reset.
+
+        Args:
+            plan: Directional document boundaries for the current call.
+        """
+        return self.direct_endpoints and not plan.is_transfer_active(plan.local_rank)
 
     def _packet_route(self, packed, plan, state_shape, reverse):
         if state_shape != (1, self.heads, 128, 128):
@@ -83,7 +96,8 @@ class KDAOneSided(KDAStateRecursiveDoubling):
         self.transport.validate(peers, self.device)
         lane = peers[::-1] if reverse else peers
         dst, src = plan.shift_peers(plan.local_rank)
-        if dst is not None and (packed is None or packed.shape != (1, self.heads, 128, 256)
+        narrow = packed is not None and packed.shape == state_shape and self.endpoint_allowed(plan)
+        if dst is not None and (packed is None or (not narrow and packed.shape != (1, self.heads, 128, 256))
                                 or packed.dtype != torch.float32 or packed.device != self.device):
             raise ValueError("Missing or invalid one-sided KDA summary")
         return lane, dst, src
@@ -107,6 +121,14 @@ class KDAOneSided(KDAStateRecursiveDoubling):
         state = packed[..., :128].contiguous() if dst is not None else None
         transfer = packed[..., 128:].contiguous() if propagate else None
         width = self.heads // self.packets
+        if src is not None and dst is not None and not propagate:
+            # Credit is already posted. The outgoing document starts on this rank, so
+            # waiting for the incoming document here would serialize independent chains.
+            for index, packet in enumerate(state.chunk(self.packets, dim=1)):
+                self.transport.send(lane[dst], packet, index)
+            for index in range(self.packets):
+                self.transport.wait(lane[src], index)
+            return receive
         with torch.autocast(device_type=self.device.type, enabled=False):
             for index in range(self.packets):
                 block = slice(index * width, (index + 1) * width)

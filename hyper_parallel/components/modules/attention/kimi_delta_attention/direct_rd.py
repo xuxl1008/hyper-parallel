@@ -157,9 +157,11 @@ class KDAStateDirectRD(KDAStateRecursiveDoubling):
         self.shard_size = 1
         self.document_routing = False
         self.direct_endpoints = False
+        self.summary_mode = "native"
 
     def configure(self, transport: DirectTransport | None, *, early: bool, shard_group: Any, heads: int,
-                  document_routing: bool = False, direct_endpoints: bool | str = False) -> None:
+                  document_routing: bool = False, direct_endpoints: bool | str = False,
+                  summary_mode: str = "native") -> None:
         """Bind precreated resources before the first forward.
 
         Args:
@@ -169,9 +171,12 @@ class KDAStateDirectRD(KDAStateRecursiveDoubling):
             heads: Number of value heads on this state lane.
             document_routing: Choose flat or sharded execution from the global document cuts.
             direct_endpoints: Reuse a single-edge native exit, or select "all_starts" for state-only fan-out.
+            summary_mode: Use native maps or the experimental single-sequence "scan" schedule.
         """
         if not isinstance(early, bool) or (early and transport is None):
             raise ValueError("Early receive publication requires a direct transport")
+        if summary_mode not in ("native", "scan"):
+            raise ValueError("Expected summary_mode='native' or 'scan'")
         if not isinstance(document_routing, bool) or (
                 not isinstance(direct_endpoints, bool) and direct_endpoints != "all_starts"):
             raise ValueError("Routing switches require booleans or direct_endpoints='all_starts'")
@@ -190,6 +195,7 @@ class KDAStateDirectRD(KDAStateRecursiveDoubling):
         self.shard_group, self.shard_size = shard_group, width
         self.transport, self.early = transport, early
         self.document_routing, self.direct_endpoints = document_routing, direct_endpoints
+        self.summary_mode = summary_mode
 
     def active_width(self, plan: RDResetPlan) -> int:
         """Return the selected group width without changing shared executor state.

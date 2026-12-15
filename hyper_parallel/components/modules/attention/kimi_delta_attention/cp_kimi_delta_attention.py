@@ -183,7 +183,7 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
 
     def bind_direct_rd(self, transport: DirectTransport | None = None, *, early: bool = False,
                        shard_group: Any = None, document_routing: bool = False,
-                       direct_endpoints: bool | str = False) -> None:
+                       direct_endpoints: bool | str = False, summary_mode: str = "native") -> None:
         """Attach optional direct RD resources after parallel binding and before training.
 
         Args:
@@ -192,14 +192,19 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
             shard_group: Contiguous block in the state group for dense or packed batch-one summaries.
             document_routing: Bypass summary sharding on packed calls without long cross-block dependencies.
             direct_endpoints: True for isolated two-rank senders, "all_starts" for all state-only origins.
+            summary_mode: The default "native" uses the existing summary kernels. The experimental "scan"
+                mode uses Ascend C recurrences for batch one, single-segment calls. It changes rounding
+                and saves one FP32 transition per interior span. Larger batches keep native summaries.
         """
         if not isinstance(self.state_cp, KDAStateDirectRD):
             raise ValueError("Bind a direct_rd state mesh before binding its resources")
-        if direct_endpoints and self.local_state_mode != "single":
-            raise ValueError("Native endpoint reuse requires local_state_mode='single'")
+        if summary_mode == "scan" and self.backend != "ascendc":
+            raise ValueError("Scan summaries require backend='ascendc'")
+        if (direct_endpoints or summary_mode != "native") and self.local_state_mode != "single":
+            raise ValueError("Endpoint reuse and scan summaries require local_state_mode='single'")
         self.state_cp.configure(transport, early=early, shard_group=shard_group,
                                 document_routing=document_routing, direct_endpoints=direct_endpoints,
-                                heads=self.num_v_heads // self.ulysses_size)
+                                heads=self.num_v_heads // self.ulysses_size, summary_mode=summary_mode)
 
     def _run_state_backend(self, operands: tuple, info: PackedSequenceInfo | None,
                            a_log: torch.Tensor, dt_bias: torch.Tensor) -> torch.Tensor:
@@ -1121,29 +1126,86 @@ def _load_state_ops():
     return ops
 
 
+def _scan_summaries(exchange):
+    """Only the Direct RD single-segment B=1 schedule has a validated scan implementation."""
+    return (isinstance(exchange, _NativeStateExchange) and not isinstance(exchange, SegmentedStateExchange)
+            and exchange.batch_size == 1 and isinstance(exchange.executor, KDAStateDirectRD)
+            and exchange.algorithm == "kda:scan")
+
+
 def _direct_exit(exchange, forward):
     """Check each direction separately, including a cached replay with no outgoing work."""
+    if _scan_summaries(exchange):
+        plan = exchange.plans[not forward]
+        return exchange.needs_summary(forward) and plan.shift_peers(plan.local_rank)[1] is None
     return (isinstance(exchange, _NativeStateExchange) and not isinstance(exchange, SegmentedStateExchange)
             and exchange.batch_size == 1 and isinstance(exchange.executor, KDAStateDirectRD)
             and exchange.executor.endpoint_allowed(exchange.plans[not forward])
             and exchange.needs_summary(forward))
 
 
-def _direct_gradient(ctx, ops, inputs, reception):
-    """Consume the first document's dH0 and keep local scan outputs for the same backward."""
+def _origin_map(exchange, state, forward):
+    """Preserve fixed-width collective buffers even when the transition is unused."""
+    if not _scan_summaries(exchange) or exchange.executor.endpoint_allowed(exchange.plans[not forward]):
+        return state
+    return torch.cat((state, torch.zeros_like(state)), -1)
+
+
+def _scan_forward_map(exchange, ops, prepared, metadata):
+    """Recover S from F(U,0) and M from F(0,I), with the same prepared K, W and gates."""
+
+    def _final(value, initial):
+        return ops.chunk_fwd_h(
+            prepared.kg, prepared.w, value, gk=prepared.gk, initial_state=initial,
+            output_final_state=True, use_exp2=True, **metadata)[2]
+
+    state = _final(prepared.u, None)
+    identity = torch.eye(128, dtype=torch.float32, device=state.device).expand_as(state).contiguous()
+    transition = _final(torch.zeros_like(prepared.u), identity)
+    # The replay cache snapshots this slot during exchange. Avoid holding the entire packet.
+    exchange.local_transition = transition.transpose(-1, -2).contiguous()
+    return torch.cat((state, transition), -1)
+
+
+def _reset_tail_map(exchange, ops, prepared, metadata, tail):
+    """After an internal reset the last document has zero entry, independent of incoming H."""
+    begin, end = tail
+    operands = prepared.kg, prepared.w, prepared.u, prepared.gk
+    # A large contiguous slice copies four tensors. Reuse full packed inputs for long fragments.
+    if 2 * (end - begin) <= exchange.local_length:
+        operands = tuple(x[:, :, begin:].contiguous() for x in operands)
+        metadata = local_chunk_metadata((0, end - begin), end - begin)
+    kg, weights, values, gates = operands
+    final = ops.chunk_fwd_h(kg, weights, values, gk=gates, initial_state=None,
+                            output_final_state=True, use_exp2=True, **metadata)[2]
+    return _origin_map(exchange, final[-1:].float().contiguous(), True)
+
+
+def _zero_terminal_scan(ctx, ops, inputs, *, reset=False):
+    """Obtain G and the local gradients for the zero-terminal recurrence."""
+    metadata = ctx.native_metadata
+    if reset and 2 * ctx.head[1] <= ctx.exchange.local_length:
+        inputs = tuple(x[:, :, :ctx.head[1]].contiguous() for x in inputs)
+        metadata = local_chunk_metadata((0, ctx.head[1]), ctx.head[1])
     gk, qg, kg, weights, grad, dv_local_head = inputs
-    sequences = len(ctx.native_metadata.get("cu_seqlens", (0, 1))) - 1
+    sequences = len(metadata.get("cu_seqlens", (0, 1))) - 1
     # Dhu emits dH0 only when h0 is present and matches the query dtype.
     zero = qg.new_zeros((sequences, ctx.exchange.heads, 128, 128))
     hidden_grad, initial_grad, dv_scan = ops.chunk_gated_delta_rule_bwd_dhu(
         qg, kg, weights, grad, dv_local_head, ctx.scale, 64,
-        gK=gk, h0=zero, dht=None, use_exp2=True, **ctx.native_metadata)
-    payload = initial_grad[:1].float().contiguous()
+        gK=gk, h0=zero, dht=None, use_exp2=True, **metadata)
+    return initial_grad[:1].float().contiguous(), (hidden_grad, dv_scan)
+
+
+def _direct_gradient(ctx, ops, inputs, reception):
+    """Consume the first document's dH0 and keep local scan outputs for the same backward."""
+    state, local_scan = _zero_terminal_scan(ctx, ops, inputs)
+    payload = _origin_map(ctx.exchange, state, False)
     transfer = ctx.exchange.exchange(ops, payload, reception, False, ctx.suffix)
-    return transfer, (hidden_grad, dv_scan)
+    return transfer, local_scan
 
 
-def _exchange_native_gradient(ctx, ops, inputs, reception):
+def _exchange_native_gradient(ctx, ops, inputs, reception, transition=None):
     """Own G/N production, reset injection and the stock dHT dtype boundary."""
     if ctx.exchange is None:
         return None, None, None
@@ -1151,7 +1213,17 @@ def _exchange_native_gradient(ctx, ops, inputs, reception):
         return ctx.exchange.terminal_states(ops, inputs, ctx.scale, reception), None, None
     gk, qg, kg, weights, grad, dv_local_head = inputs
     maps = None
-    if ctx.exchange.needs_summary(False):
+    if _scan_summaries(ctx.exchange) and ctx.exchange.needs_summary(False):
+        reset = ctx.head[1] < ctx.exchange.local_length
+        state, local_scan = _zero_terminal_scan(ctx, ops, inputs, reset=reset)
+        del local_scan
+        if reset:
+            maps = _origin_map(ctx.exchange, state, False)
+        else:
+            if transition is None:
+                raise RuntimeError("Missing forward transition for an interior KDA scan")
+            maps = torch.cat((state, transition), -1)
+    elif ctx.exchange.needs_summary(False):
         # Only the stock G/N ABI rounds gk; local dhu/finalize retain FP32.
         summary_gate = gk.to(qg.dtype)
         # The public backward summary processes one window, unlike forward S/M.
@@ -1212,9 +1284,14 @@ class _AscendCKDAState(torch.autograd.Function):
                     prepared.kg, prepared.w, prepared.u, gk=prepared.gk, initial_state=None,
                     output_final_state=True, use_exp2=True, **metadata)
                 # Only the last fragment can continue past the local cut.
-                maps = final[-1:].float().contiguous()
+                maps = _origin_map(exchange, final[-1:].float().contiguous(), True)
                 finish_options["local_scan"] = (hidden, values)
                 del final
+            elif _scan_summaries(exchange) and exchange.needs_summary(True):
+                if tail[0] == 0:
+                    maps = _scan_forward_map(exchange, ops, prepared, metadata)
+                else:
+                    maps = _reset_tail_map(exchange, ops, prepared, metadata, tail)
             elif exchange.needs_summary(True):
                 maps = ops.pre_process_fwd_kernel_merged(
                     prepared.kg, prepared.w, prepared.u, gk=prepared.gk, cu_seqlens=tail)
@@ -1222,6 +1299,11 @@ class _AscendCKDAState(torch.autograd.Function):
             del maps, reception
             if exchange.info is not None:
                 initial = exchange.info.first_state(initial)
+        # A checkpoint replay restores the same tensor from the per-invocation cache.
+        # Release the exchange reference so saved tensor hooks control its lifetime.
+        ctx.has_transition = _scan_summaries(exchange) and exchange.local_transition is not None
+        if ctx.has_transition:
+            finish_options["transition"], exchange.local_transition = exchange.local_transition, None
         output = finish_kda_native_forward(
             ctx, inputs, prepared, initial, scale, lower_bound, metadata,
             compress_entry=exchange is not None and exchange.info is not None, **finish_options)
@@ -1243,6 +1325,9 @@ class _AscendCKDAState(torch.autograd.Function):
         ops = _load_state_ops()
         # Share one unpack across phases, including checkpoint recomputation.
         saved = ctx.saved_tensors
+        transition = None
+        if ctx.has_transition:
+            saved, transition = saved[:-1], saved[-1]
         reception = ctx.exchange.receive(saved[12], False)
         saved = restore_kda_native_backward(ctx, saved)
         gk, weights, qg, kg = saved[4], saved[7], saved[9], saved[10]
@@ -1253,7 +1338,7 @@ class _AscendCKDAState(torch.autograd.Function):
             transfer, finish_options["local_scan"] = _direct_gradient(ctx, ops, operands, reception)
             terminal, send_handle, outgoing = transfer
         else:
-            terminal, send_handle, outgoing = _exchange_native_gradient(ctx, ops, operands, reception)
+            terminal, send_handle, outgoing = _exchange_native_gradient(ctx, ops, operands, reception, transition)
         del reception
         gradients = finish_kda_native_backward(ctx, saved, grad, d_aqk, dv_local_head, dq_raw, terminal,
                                                 **finish_options)
@@ -1339,9 +1424,11 @@ def ascendc_state_kda(
         if local_state_mode != "single" or cache_segment_boundary:
             raise ValueError("Invalid local_state_mode or missing two_segments for boundary caching")
         p2p_head_chunks = _native_packets(state_cp, batch, p2p_head_chunks)
+        scan = batch == 1 and isinstance(state_cp, KDAStateDirectRD) and state_cp.summary_mode == "scan"
         exchange = _NativeStateExchange(cp_mesh, state_cp, sequence_info, tokens, query.shape[2],
                                         p2p_head_chunks, reuse_cp_state_on_recompute=reuse_cp_state_on_recompute,
-                                        cache_key=cache_key, algorithm="kda", batch_size=batch)
+                                        cache_key=cache_key, algorithm="kda:scan" if scan else "kda",
+                                        batch_size=batch)
     metadata = local_chunk_metadata(offsets, batch * tokens)
     # Local packing preserves the state mesh: every sample still follows its
     # own cross-rank chain. Parameters retain their original head dimensions.

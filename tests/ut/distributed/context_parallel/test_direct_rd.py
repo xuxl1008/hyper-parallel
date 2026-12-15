@@ -20,6 +20,7 @@ from unittest.mock import Mock, patch
 import torch
 
 from hyper_parallel.components.modules import KimiDeltaAttention
+from hyper_parallel.components.modules.attention.kimi_delta_attention import cp_kimi_delta_attention as kda
 from hyper_parallel.components.modules.attention.kimi_delta_attention import cp_recursive_doubling as rd
 from hyper_parallel.components.modules.attention.kimi_delta_attention.direct_rd import (
     KDAStateDirectRD, direct_steps,
@@ -36,6 +37,93 @@ def _mock_exchange(rank, n):
 
 def _executor(rank, n):
     return _mock_exchange(rank, n)[0]
+
+
+class TestScanSummaries(unittest.TestCase):
+    """Check opt-in scans, independent document fragments and the cached adjoint."""
+
+    @staticmethod
+    def _exchange(rank, batch=1):
+        executor = _executor(rank, 3)
+        mesh = SimpleNamespace(rank_list=executor.exchange.peers, get_local_rank=lambda: rank,
+                               size=lambda: 3, get_group=lambda: None)
+        executor.configure(None, early=False, shard_group=None, heads=1, summary_mode="scan")
+        return NativeStateExchange(mesh, executor, None, 64, 1, algorithm="kda:scan", batch_size=batch)
+
+    def test_scan_is_opt_in(self):
+        """Reject invalid or incompatible options before the first collective."""
+        executor = _executor(1, 3)
+        self.assertEqual(executor.summary_mode, "native")
+        with self.assertRaisesRegex(ValueError, "summary_mode"):
+            executor.configure(None, early=False, shard_group=None, heads=1, summary_mode="other")
+        layer = SimpleNamespace(state_cp=executor, local_state_mode="single", backend="triton")
+        with self.assertRaisesRegex(ValueError, "ascendc"):
+            kda.CPKimiDeltaAttentionModule.bind_direct_rd(layer, summary_mode="scan")
+        layer.backend, layer.local_state_mode = "ascendc", "dual_cp"
+        with self.assertRaisesRegex(ValueError, "single"):
+            kda.CPKimiDeltaAttentionModule.bind_direct_rd(layer, summary_mode="scan")
+        self.assertFalse(kda._scan_summaries(self._exchange(1, batch=2)))
+
+    def test_scan_origin_and_replay(self):
+        """Only a real zero-input producer may reuse the endpoint scan."""
+        for reverse in (False, True):
+            exchange = self._exchange(2 if reverse else 0)
+            self.assertTrue(kda._direct_exit(exchange, not reverse))
+            self.assertFalse(kda._direct_exit(exchange, reverse))
+            self.assertFalse(kda._direct_exit(self._exchange(1), not reverse))
+        origin = self._exchange(0)
+        origin._replay_entry = (None,)
+        self.assertFalse(kda._direct_exit(origin, True))
+
+    def test_forward_map_and_reverse_adjoint(self):
+        """Use a nonsymmetric transform to detect a missing transpose or nonzero second input."""
+        exchange = self._exchange(1)
+        eye = torch.eye(128).view(1, 1, 128, 128)
+        matrix = eye.roll(1, -1)
+        value = torch.arange(128.).expand_as(eye)
+        prepared = SimpleNamespace(kg=eye, w=matrix, u=value, gk=eye)
+
+        def _forward(key, weights, update, *, initial_state, **_kwargs):
+            self.assertIs(key, prepared.kg)
+            state = update if initial_state is None else update + weights @ initial_state
+            return None, None, state
+
+        ops = SimpleNamespace(chunk_fwd_h=_forward)
+        packet = kda._scan_forward_map(exchange, ops, prepared, {})
+        torch.testing.assert_close(packet, torch.cat((value, matrix), -1))
+        torch.testing.assert_close(exchange.local_transition, matrix.mT)
+        self.assertTrue(exchange.local_transition.is_contiguous())
+        exchange.exchange = Mock(return_value=(None, None, None))
+        ctx = SimpleNamespace(exchange=exchange, head=(0, 64), suffix=1, native_metadata={}, scale=1.)
+        ops.chunk_gated_delta_rule_bwd_dhu = Mock(return_value=(eye, value, eye))
+        kda._exchange_native_gradient(ctx, ops, (eye,) * 6, None, exchange.local_transition)
+        reverse = exchange.exchange.call_args.args[1]
+        torch.testing.assert_close(reverse, torch.cat((value, matrix.mT), -1))
+        self.assertIsNone(ops.chunk_gated_delta_rule_bwd_dhu.call_args.kwargs["dht"])
+        with self.assertRaisesRegex(RuntimeError, "Missing forward transition"):
+            kda._exchange_native_gradient(ctx, ops, (eye,) * 6, None)
+
+    def test_reset_cuts_the_transition(self):
+        """A split rank publishes only its tail state and its first fragment's gradient."""
+        exchange = self._exchange(1)
+        tokens = torch.ones(1, 1, 64, 128)
+        prepared = SimpleNamespace(kg=tokens, w=tokens, u=tokens, gk=tokens)
+        states = torch.arange(2.).reshape(2, 1, 1, 1).expand(2, 1, 128, 128)
+        for cut in (13, 51):
+            metadata = kda.local_chunk_metadata((0, cut, 64), 64)
+            ops = SimpleNamespace(chunk_fwd_h=Mock(return_value=(None, None, states)))
+            packet = kda._reset_tail_map(exchange, ops, prepared, metadata, (cut, 64))
+            self.assertEqual(ops.chunk_fwd_h.call_count, 1)
+            self.assertEqual(ops.chunk_fwd_h.call_args.args[0].shape[2], 64 if cut == 13 else 13)
+            torch.testing.assert_close(packet[..., :128], states[-1:])
+            torch.testing.assert_close(packet[..., 128:], torch.zeros_like(states[-1:]))
+            self.assertIsNone(exchange.local_transition)
+            exchange.exchange = Mock(return_value=(None, None, None))
+            ctx = SimpleNamespace(exchange=exchange, head=(0, cut), suffix=1, native_metadata=metadata, scale=1.)
+            ops.chunk_gated_delta_rule_bwd_dhu = Mock(return_value=(tokens, states.flip(0), tokens))
+            kda._exchange_native_gradient(ctx, ops, (tokens,) * 6, None)
+            self.assertEqual(ops.chunk_gated_delta_rule_bwd_dhu.call_args.args[0].shape[2], 13 if cut == 13 else 64)
+            torch.testing.assert_close(exchange.exchange.call_args.args[1], packet)
 
 
 class TestDirectRD(unittest.TestCase):

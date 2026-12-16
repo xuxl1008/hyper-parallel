@@ -367,6 +367,9 @@ original token halo before hybrid exchange. Grouped AllGather and RD are not
 exposed for GDN.
 Convolution is selected independently with `conv_backend`; `conv_backend="ascendc"`
 requires `causal_conv1d` and `causal_conv1d_bwd` with the SiLU derivative included.
+The experimental `conv_backend="ascendc_triton_bwd"` uses the same forward and
+the FLA Triton Ascend joint backward. It requires the private
+`_launch_bwd_coregrid` interface with `y_linear` for preactivation reuse.
 
 KDA state P2P, AllGather, sparse TND AllToAllV, grouped AllGather/P2P and recursive doubling
 additionally require native CP summary/merge APIs. RD shares the existing

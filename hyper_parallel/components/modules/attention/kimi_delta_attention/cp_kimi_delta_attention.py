@@ -33,7 +33,9 @@ from hyper_parallel.components.functional.kimi_delta_attention_triton import (
     get_fla_kda_staged_ops, validate_triton_kda_inputs, validate_kda_state_summary,
     kda_state_gradient_summary_from_prepared, kda_state_summary_forward_from_prepared,
 )
-from hyper_parallel.components.functional.linear_attention_convolution import fused_causal_conv1d, packed_causal_conv1d
+from hyper_parallel.components.functional.linear_attention_convolution import (
+    ASCENDC_CONV_BACKENDS, fused_causal_conv1d, packed_causal_conv1d,
+)
 from hyper_parallel.components.modules.attention.linear_attention_utils.cp_state_exchange import (
     NativeStateAllGather, NativeStateExchange as _NativeStateExchange,
     native_state_intervals as _native_ag_intervals, bind_cp_recompute_cache,
@@ -112,7 +114,7 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
 
     def _validate_conv_halo(self, optimize_conv_halo: bool) -> None:
         if not isinstance(optimize_conv_halo, bool) or (
-                optimize_conv_halo and (self.conv_backend != "ascendc" or self.convolve_after_exchange
+                optimize_conv_halo and (self.conv_backend not in ASCENDC_CONV_BACKENDS or self.convolve_after_exchange
                                         or self.overlap_ulysses or not self.use_short_conv)):
             raise ValueError("optimize_conv_halo requires pre-exchange Ascend C convolution without Ulysses overlap")
 

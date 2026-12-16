@@ -16,7 +16,9 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from functools import lru_cache
+from inspect import signature
+from typing import TYPE_CHECKING, Any, Callable
 
 import torch
 from torch import nn
@@ -26,6 +28,9 @@ if TYPE_CHECKING:
     from hyper_parallel.components.modules.attention.linear_attention_utils.sequence_layout import (
         PackedSequenceInfo,
     )
+
+
+ASCENDC_CONV_BACKENDS = ("ascendc", "ascendc_triton_bwd")
 
 
 def validate_causal_convolution(convolution: nn.Conv1d, *, require_activation: bool = False) -> None:
@@ -50,7 +55,7 @@ def validate_conv_backend(backend: str) -> str:
     """Validate an explicit convolution backend without loading kernels.
 
     Args:
-        backend: One of ``eager``, ``triton``, or ``ascendc``.
+        backend: One of ``eager``, ``triton``, ``ascendc`` or ``ascendc_triton_bwd``.
 
     Returns:
         The validated backend, without changing its spelling or default.
@@ -58,8 +63,9 @@ def validate_conv_backend(backend: str) -> str:
     Raises:
         ValueError: If the backend is unsupported.
     """
-    if backend not in ("eager", "triton", "ascendc"):
-        raise ValueError(f"Unsupported convolution backend {backend!r}; expected eager, triton, or ascendc.")
+    if backend not in ("eager", "triton", *ASCENDC_CONV_BACKENDS):
+        raise ValueError(f"Unsupported convolution backend {backend!r}. "
+                         "Expected eager, triton, ascendc or ascendc_triton_bwd.")
     return backend
 
 
@@ -107,6 +113,48 @@ def ascendc_conv_backward(saved: tuple, grad_output: torch.Tensor, has_bias: boo
             grad_bias if has_bias else None)
 
 
+@lru_cache(maxsize=1)
+def _joint_triton_kernel() -> Callable:
+    """Require an FLA Ascend kernel that can consume the native preactivation."""
+    from hyper_parallel.components.ops._dependency import import_fla_module  # pylint: disable=import-outside-toplevel
+
+    try:
+        module = import_fla_module("fla.modules.causal_conv1d.backends.triton_ascend")
+        launch = module._launch_bwd_coregrid  # pylint: disable=protected-access
+        signature(launch).bind(x=None, dy=None, weight=None, bias=None, residual=None, activation="silu",
+                               cu_seqlens=None, cu_seqlens_cpu=None, y_linear=None)
+    except (ImportError, AttributeError, TypeError, ValueError) as exc:
+        raise RuntimeError(
+            "ascendc_triton_bwd requires FLA Triton Ascend _launch_bwd_coregrid with y_linear. "
+            "Install a compatible FLA build or select conv_backend='ascendc'."
+        ) from exc
+    return launch
+
+
+def joint_conv_backward(saved: tuple, grad_output: torch.Tensor, bias: torch.Tensor | None, backend: str) -> tuple:
+    """Differentiate the Ascend C forward with the selected joint SiLU and convolution kernel.
+
+    Args:
+        saved: Native input, transposed weight, preactivation and optional CPU offsets.
+        grad_output: BSC gradient including any zero prefix.
+        bias: Optional channel bias used in forward.
+        backend: Validated Ascend C forward backend.
+    """
+    if backend == "ascendc":
+        return ascendc_conv_backward(saved, grad_output, bias is not None)
+    if backend != "ascendc_triton_bwd":
+        raise ValueError(f"Invalid joint convolution backend {backend!r}")
+    inputs, weight, preactivation, cpu_offsets = saved
+    offsets = None if cpu_offsets is None else cpu_offsets.to(device=inputs.device, dtype=torch.int32)
+    # FLA expects BSC even for a flattened packed sequence with B=1.
+    dx, dw, db, _ = _joint_triton_kernel()(
+        x=inputs.view_as(grad_output), dy=grad_output.contiguous(), weight=weight.transpose(0, 1),
+        bias=bias, residual=None, activation="silu", cu_seqlens=offsets, cu_seqlens_cpu=cpu_offsets,
+        y_linear=preactivation.reshape_as(grad_output).contiguous(),
+    )
+    return dx, dw.unsqueeze(1).contiguous(), db
+
+
 class _AscendCConvolution(torch.autograd.Function):
     """Shared dense/packed convolution with joint SiLU and convolution backward."""
 
@@ -117,6 +165,7 @@ class _AscendCConvolution(torch.autograd.Function):
         weight: torch.Tensor,
         bias: torch.Tensor | None,
         offsets: tuple[int, ...] | None,
+        backend: str,
     ) -> torch.Tensor:
         """Save preactivation and per-call metadata for joint backward.
 
@@ -126,23 +175,25 @@ class _AscendCConvolution(torch.autograd.Function):
             weight: Depthwise convolution parameter with shape ``[C,1,W]``.
             bias: Optional channel bias.
             offsets: Packed document boundaries, or None for independent dense samples.
+            backend: Selected joint SiLU and convolution backend.
         """
         output, saved = ascendc_conv_forward(inputs, weight, bias, offsets)
-        ctx.save_for_backward(*saved)
-        ctx.has_bias = bias is not None
+        ctx.save_for_backward(*saved, bias)
+        ctx.backend = backend
         return output
 
     @staticmethod
     def backward(
         ctx: Any, grad_output: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, None]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, None, None]:
         """Differentiate SiLU once inside the native convolution backward.
 
         Args:
             ctx: Autograd context holding this call's forward tensors and layout.
             grad_output: Gradient of the activated convolution output.
         """
-        return (*ascendc_conv_backward(ctx.saved_tensors, grad_output, ctx.has_bias), None)
+        saved = ctx.saved_tensors
+        return (*joint_conv_backward(saved[:-1], grad_output, saved[-1], ctx.backend), None, None)
 
 
 def _with_history(
@@ -278,7 +329,7 @@ def fused_causal_conv1d(
         halo: Already exchanged ``[B,W-1,C]`` history for dense batches, or
             ``[1,W-1,C]`` history whose valid prefix is selected by packed metadata.
             This helper adds no communication.
-        backend: Explicit ``triton`` or ``ascendc`` selection, with no fallback.
+        backend: Explicit fused convolution selection, with no fallback.
         dilation: Source convolution dilation; fused kernels require one.
 
     Returns:
@@ -294,8 +345,8 @@ def fused_causal_conv1d(
         gradient to the input dtype before convolution backward. Dense batch samples
         remain separate; only packed inputs with explicit metadata are flattened.
     """
-    if backend not in ("triton", "ascendc"):
-        raise ValueError(f"Fused convolution requires triton or ascendc, got {backend!r}.")
+    if backend not in ("triton", *ASCENDC_CONV_BACKENDS):
+        raise ValueError(f"Fused convolution requires triton, ascendc or ascendc_triton_bwd, got {backend!r}.")
     if dilation != 1:
         raise ValueError("Fused convolution requires dilation=1.")
     if inputs.device.type != "npu":
@@ -306,7 +357,7 @@ def fused_causal_conv1d(
         output = _triton_convolution(extended, weight, bias, info, offsets, halo is None)
     else:
         extended, offsets, prefix = prepare_ascendc_conv(inputs, weight, bias, info, halo, dilation)
-        output = _AscendCConvolution.apply(extended, weight, bias, offsets)
+        output = _AscendCConvolution.apply(extended, weight, bias, offsets, backend)
     return output[:, prefix:]
 
 
@@ -381,7 +432,7 @@ def packed_causal_conv1d(
         halo: Optional already exchanged causal history; this function adds no communication.
         weight: Optional local parameter view with shape ``[C, 1, W]``.
         bias: Optional local bias; used with an explicit weight override.
-        backend: ``eager`` by default, or explicitly ``triton`` / ``ascendc``
+        backend: ``eager`` by default, or explicitly ``triton`` / ``ascendc`` / ``ascendc_triton_bwd``
             for optional NPU kernels. The selected backend never silently falls back.
 
     Returns:

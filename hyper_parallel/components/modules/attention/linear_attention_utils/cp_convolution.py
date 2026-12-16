@@ -26,12 +26,12 @@ from hyper_parallel.components.modules.attention.linear_attention_utils.sequence
     PackedSequenceInfo, plan_packed_summary_exchange,
 )
 from hyper_parallel.components.functional.linear_attention_convolution import (
-    ascendc_conv_backward, ascendc_conv_forward, prepare_ascendc_conv, run_causal_short_conv,
+    ASCENDC_CONV_BACKENDS, ascendc_conv_forward, joint_conv_backward, prepare_ascendc_conv, run_causal_short_conv,
 )
 
 
 def _validate_halo_inputs(backend, projected, convolutions):
-    if backend != "ascendc" or len(projected) != len(convolutions) or any(
+    if backend not in ASCENDC_CONV_BACKENDS or len(projected) != len(convolutions) or any(
             conv.dilation != (1,) for conv in convolutions):
         raise ValueError("Optimized convolution halos require matching Ascend C inputs with dilation=1")
 
@@ -89,7 +89,7 @@ def causal_convolutions_with_halo(
                 for tensor, convolution in zip(projected, convolutions)
             )
         return _AscendCHalo.apply(
-            cp_mesh, cp_rank, cp_size, sequence_info, halo_width, *projected,
+            cp_mesh, cp_rank, cp_size, sequence_info, halo_width, backend, *projected,
             *(conv.weight for conv in convolutions), *(conv.bias for conv in convolutions))
     channel_sizes = [tensor.shape[-1] for tensor in projected]
     packed_tail = torch.cat(
@@ -165,7 +165,7 @@ class _AscendCHalo(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx: Any, mesh: DeviceMesh, rank: int, size: int, info: Optional[PackedSequenceInfo],
-                width: int, *branches: Optional[torch.Tensor]) -> tuple[torch.Tensor, ...]:
+                width: int, backend: str, *branches: Optional[torch.Tensor]) -> tuple[torch.Tensor, ...]:
         """Exchange one packed tail and save per-branch native backward operands.
 
         Args:
@@ -174,6 +174,7 @@ class _AscendCHalo(torch.autograd.Function):
             size: Number of mesh ranks.
             info: Optional packed sequence metadata.
             width: History length in tokens.
+            backend: Selected joint SiLU and convolution backend.
             branches: Inputs followed by weights and optional biases.
         """
         count = len(branches) // 3
@@ -189,17 +190,17 @@ class _AscendCHalo(torch.autograd.Function):
                 halo = None
             extended, offsets, prefix = prepare_ascendc_conv(x, weight, bias, info, halo, 1)
             y, operands = ascendc_conv_forward(extended, weight, bias, offsets)
-            saved.extend(operands)
+            saved.extend((*operands, bias))
             outputs.append(y[:, prefix:])
         ctx.save_for_backward(*saved)
         ctx.route = mesh, rank, size, width, prefix
-        ctx.has_bias = tuple(bias is not None for bias in biases)
+        ctx.backend = backend
         return tuple(outputs)
 
     @staticmethod
     @once_differentiable
     def backward(ctx: Any, *gradients: torch.Tensor) -> tuple:
-        """Reverse one packed exchange and accumulate only into freshly allocated native dX.
+        """Reverse one packed exchange and accumulate only into freshly allocated dX.
 
         Args:
             gradients: Output gradient for each convolution branch.
@@ -211,7 +212,8 @@ class _AscendCHalo(torch.autograd.Function):
             if prefix:
                 zeros = grad.new_zeros((grad.shape[0], prefix, grad.shape[-1]))
                 grad = torch.cat((zeros, grad), dim=1)
-            dx, dw, db = ascendc_conv_backward(saved[4 * index:4 * index + 4], grad, ctx.has_bias[index])
+            operands = saved[5 * index:5 * (index + 1)]
+            dx, dw, db = joint_conv_backward(operands[:-1], grad, operands[-1], ctx.backend)
             dxs.append(dx)
             dws.append(dw)
             dbs.append(db)
@@ -229,4 +231,4 @@ class _AscendCHalo(torch.autograd.Function):
         if rank < size - 1:
             for dx, update in zip(dxs, received.split(channels, dim=-1)):
                 dx[:, -width:].add_(update)
-        return (None, None, None, None, None, *(dx[:, prefix:] for dx in dxs), *dws, *dbs)
+        return (None, None, None, None, None, None, *(dx[:, prefix:] for dx in dxs), *dws, *dbs)

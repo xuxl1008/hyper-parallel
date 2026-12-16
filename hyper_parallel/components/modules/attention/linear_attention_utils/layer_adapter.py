@@ -22,6 +22,7 @@ from typing import Any
 import torch
 from torch import nn
 
+from hyper_parallel.components.functional.linear_attention_convolution import validate_conv_backend
 from hyper_parallel.components.modules.attention.linear_attention_utils.sequence_layout import (
     resolve_packed_sequence,
 )
@@ -116,8 +117,8 @@ def validate_backend_options(options: Any) -> str:
     if backend not in ("eager", "triton", "ascendc"):
         raise ValueError("backend must be eager, triton or ascendc")
     conv = options.get("conv_backend")
-    if conv is not None and conv not in ("eager", "triton", "ascendc"):
-        raise ValueError("conv_backend must be eager, triton or ascendc")
+    if conv is not None:
+        validate_conv_backend(conv)
     chunk = options.get("chunk_size", 64)
     if (not isinstance(chunk, int) or isinstance(chunk, bool)) or chunk < 1 or (backend != "eager" and chunk != 64):
         raise ValueError("chunk_size must be positive; fused backends require 64")

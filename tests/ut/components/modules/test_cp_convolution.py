@@ -22,6 +22,7 @@ from torch import nn
 
 from hyper_parallel.components.functional import linear_attention_convolution as functional
 from hyper_parallel.components.modules.attention.linear_attention_utils import cp_convolution as conv
+from hyper_parallel.components.modules.attention.linear_attention_utils.layer_adapter import validate_backend_options
 from hyper_parallel.components.modules.attention.linear_attention_utils.sequence_layout import PackedSequenceInfo
 
 
@@ -35,8 +36,8 @@ def _forward(x, weight, bias, offsets):
     return x * 2, (x, weight, x, None)
 
 
-def _backward(saved, dy, has_bias):
-    del has_bias
+def _backward(saved, dy, bias, backend):
+    del bias, backend
     # Nonzero prefix gradients expose left/right padding errors independently of local convolution math.
     dx = dy * 2
     dx[dy == 0] = 3
@@ -45,6 +46,60 @@ def _backward(saved, dy, has_bias):
 
 class TestCPConvolution(unittest.TestCase):
     """Check halo packing, document resets, input gradient isolation and mesh ordering."""
+
+    def test_joint_backend_is_explicit(self):
+        """Feature: Mixed convolution backends.
+        Description: Select the joint backward and simulate a version without y_linear.
+        Expectation: Only convolution accepts this name and missing support fails explicitly.
+        """
+        backend = "ascendc_triton_bwd"
+        self.assertEqual(validate_backend_options({"conv_backend": backend}), "eager")
+        with self.assertRaises(ValueError):
+            validate_backend_options({"backend": backend})
+        functional._joint_triton_kernel.cache_clear()
+        self.addCleanup(functional._joint_triton_kernel.cache_clear)
+        with patch("hyper_parallel.components.ops._dependency.import_fla_module") as load:
+            load.return_value = SimpleNamespace(_launch_bwd_coregrid=lambda x: x)
+            with self.assertRaisesRegex(RuntimeError, "y_linear"):
+                functional._joint_triton_kernel()
+
+    def test_joint_backward_operands(self):
+        """Feature: Joint SiLU and convolution gradients.
+        Description: Run the local autograd boundary for a dense batch and a flattened packed input.
+        Expectation: Reuse preactivation storage, preserve offsets and restore source weight layout.
+        """
+        for batch, offsets in ((2, None), (1, (0, 2, 7))):
+            x = torch.randn(batch, 7, 16, requires_grad=True)
+            w = torch.randn(16, 1, 4, requires_grad=True)
+            bias = torch.randn(16, requires_grad=True) if offsets else None
+            cpu = torch.tensor(offsets) if offsets else None
+            raw = x.flatten(0, 1) if offsets else x
+            y = torch.randn_like(raw)
+            operands = (raw, w[:, 0].t().contiguous(), y, cpu)
+            dx, dw = torch.randn_like(x), torch.randn(16, 4)
+            db = torch.randn_like(bias) if bias is not None else None
+            dy = torch.randn(batch, 16, 7).transpose(1, 2)
+            with patch.object(functional, "ascendc_conv_forward", return_value=(y.view_as(x), operands)), \
+                    patch.object(functional, "_joint_triton_kernel") as get_kernel:
+                launch = get_kernel.return_value
+                launch.return_value = dx, dw, db, None
+                out = functional._AscendCConvolution.apply(x, w, bias, offsets, "ascendc_triton_bwd")
+                out.backward(dy)
+            kw = launch.call_args.kwargs
+            self.assertEqual(kw["activation"], "silu")
+            self.assertEqual(kw["y_linear"].data_ptr(), y.data_ptr())
+            self.assertEqual(kw["y_linear"].shape, x.shape)
+            self.assertTrue(kw["dy"].is_contiguous())
+            torch.testing.assert_close(kw["dy"], dy)
+            torch.testing.assert_close(kw["x"], x)
+            torch.testing.assert_close(kw["weight"], w[:, 0])
+            torch.testing.assert_close(kw["bias"], bias)
+            torch.testing.assert_close(kw["cu_seqlens_cpu"], cpu)
+            torch.testing.assert_close(kw["cu_seqlens"], cpu.int() if offsets else None)
+            torch.testing.assert_close(x.grad, dx)
+            torch.testing.assert_close(w.grad, dw[:, None])
+            if bias is not None:
+                torch.testing.assert_close(bias.grad, db)
 
     def test_disconnected_documents_skip_collectives(self):
         """Feature: Causal convolution boundaries.
@@ -67,6 +122,11 @@ class TestCPConvolution(unittest.TestCase):
         Description: Check the native gradient path on a short fragment.
         Expectation: Short packed histories are right aligned and contributions affect only the local tail.
         """
+        for backend in functional.ASCENDC_CONV_BACKENDS:
+            with self.subTest(backend=backend):
+                self._check_suffix_and_tail(backend)
+
+    def _check_suffix_and_tail(self, backend):
         layers = [nn.Conv1d(c, c, 4, groups=c, bias=False) for c in (2, 3, 4)]
         for prefix in range(4):
             info = PackedSequenceInfo((0, 8 - prefix, 24), 8, 16)
@@ -82,12 +142,13 @@ class TestCPConvolution(unittest.TestCase):
 
             with patch.object(conv, "prepare_ascendc_conv", _prepare), \
                  patch.object(conv, "ascendc_conv_forward", _forward), \
-                 patch.object(conv, "ascendc_conv_backward", _backward), \
+                 patch.object(conv, "joint_conv_backward", side_effect=_backward) as backward, \
                  patch.object(conv, "_exchange_previous_rank_halo", _transfer):
                 out = conv.causal_convolutions_with_halo(
-                    tuple(inputs), tuple(layers), mesh, 1, 3, info, "ascendc", optimize_halo=True)
+                    tuple(inputs), tuple(layers), mesh, 1, 3, info, backend, optimize_halo=True)
                 seeds = [torch.ones_like(t) for t in out]
                 torch.autograd.backward(out, seeds)
+            self.assertEqual([call.args[-1] for call in backward.call_args_list], [backend] * 3)
             self.assertEqual(len(sent), 1)
             expected = torch.zeros(1, 3, 9)
             expected[:, 3 - prefix:] = 3

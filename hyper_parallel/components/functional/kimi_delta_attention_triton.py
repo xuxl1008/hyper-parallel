@@ -627,6 +627,12 @@ def _launch_kda_state_gradient_summary(
     return grad_state_ext
 
 
+@lru_cache(maxsize=16)
+def _transition_tile_width(device: torch.device) -> int:
+    """Keep the conservative FP32 tile outside the qualified Ascend 910B3 path."""
+    return 128 if torch.npu.get_device_name(device) == "Ascend910B3" else 32
+
+
 @torch.compiler.disable
 def _launch_kda_paired_state_summary(
     key: torch.Tensor,
@@ -689,10 +695,10 @@ def _launch_kda_paired_state_summary(
         num_warps=2,
     )
     if output_transition:
-        # Bound the release compiler's UB use for FP32 loop-carried transfers.
-        # The smaller column tile and single stage preserve chunk composition
-        # order; the wider, double-buffered launch can exceed local storage.
-        kda_state_transition_kernel[(triton.cdiv(key_dim, 32), batch * heads)](
+        # A wider tile shares the per-chunk K^T W across more output columns.
+        # Keep a single stage to bound local storage for the FP32 recurrence.
+        tile_width = _transition_tile_width(key.device)
+        kda_state_transition_kernel[(triton.cdiv(key_dim, tile_width), batch * heads)](
             key,
             w,
             gate,
@@ -701,7 +707,7 @@ def _launch_kda_paired_state_summary(
             H=heads,
             K=key_dim,
             BT=chunk_size,
-            BV=32,
+            BV=tile_width,
             num_warps=4,
             num_stages=1,
         )

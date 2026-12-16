@@ -760,12 +760,12 @@ class _KDAStateCPFunction(torch.autograd.Function):
             (chunk_size, lower_bound, scale, safe_gate), receive_previous,
             reuse_cp_state_on_recompute, cache_key)
 
+        # This path saves neither W/U nor gated Q. Backward reconstructs all three
+        # together, so FLA can omit gated Q while still producing the gated key.
         w, u, _, kg, attention_qk, attention_kk = ops.chunk_kda_fwd_intra(
             q=query, k=key, v=value, gk=gate, beta=beta, scale=scale, chunk_size=chunk_size, safe_gate=safe_gate,
-            disable_recompute=True, **varlen,
+            disable_recompute=False, **varlen,
         )
-        # The gated query is unused here and is recomputed in backward.
-        del _
         if cached_state is not None:
             initial_state, state_cache = cached_state
             send_handle = send_state = None

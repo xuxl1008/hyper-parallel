@@ -165,7 +165,8 @@ def ascendc_chunk_kda(
 
 def finish_kda_native_forward(ctx: Any, inputs: tuple[torch.Tensor, ...], prepared: KDANativePrepared,
                               initial: torch.Tensor | None, scale: float, lower_bound: float,
-                              metadata: dict, *, compress_entry: bool = False) -> torch.Tensor:
+                              metadata: dict, *, compress_entry: bool = False,
+                              local_scan: tuple[torch.Tensor, torch.Tensor] | None = None) -> torch.Tensor:
     """Apply the incoming state, finalize outputs and retain the inputs for backward recomputation.
 
     Args:
@@ -178,12 +179,18 @@ def finish_kda_native_forward(ctx: Any, inputs: tuple[torch.Tensor, ...], prepar
         metadata: Local packed indices, or an empty dense descriptor.
         compress_entry: Keep only the first external entry for a contiguous packed CP interval.
             Dense batches packed locally require all sample entries and leave this false.
+        local_scan: Hidden states and updated values from an already executed zero-entry scan.
     """
     ops = load_kda_native_ops()
     _, _, value, gate, _, a_log, dt_bias = inputs
-    hidden, v_new, _ = ops.chunk_fwd_h(
-        prepared.kg, prepared.w, prepared.u, gk=prepared.gk, initial_state=initial,
-        output_final_state=False, use_exp2=True, **metadata)
+    if local_scan is None:
+        hidden, v_new, _ = ops.chunk_fwd_h(
+            prepared.kg, prepared.w, prepared.u, gk=prepared.gk, initial_state=initial,
+            output_final_state=False, use_exp2=True, **metadata)
+    else:
+        if initial is not None:
+            raise ValueError("Cannot reuse a zero-entry scan with an incoming state")
+        hidden, v_new = local_scan
     output = ops.chunk_kda_fwd_finalize(
         prepared.qg_scaled, prepared.aqk, v_new, hidden, output_layout="BSND", **metadata)
     prepared = prepared._replace(gk=None, w=None, u=None, qg=None, kg=None, qg_scaled=None)
@@ -254,7 +261,8 @@ def prepare_kda_native_backward(ctx: Any, saved_tensors: tuple, grad_output: tor
 
 def finish_kda_native_backward(ctx: Any, saved_tensors: tuple, grad: torch.Tensor, d_aqk: torch.Tensor,
                                dv_local_head: torch.Tensor, dq_raw: torch.Tensor,
-                               terminal: torch.Tensor | None) -> tuple:
+                               terminal: torch.Tensor | None, *,
+                               local_scan: tuple[torch.Tensor, torch.Tensor] | None = None) -> tuple:
     """Apply dHT and finish native Q/K/V, raw gate and sigmoid gradients.
 
     Args:
@@ -265,6 +273,7 @@ def finish_kda_native_backward(ctx: Any, saved_tensors: tuple, grad: torch.Tenso
         dv_local_head: Head-major local value gradient before state feedback.
         dq_raw: Native raw query-gradient intermediate.
         terminal: Terminal recurrent-state gradient, or None for zero exit.
+        local_scan: State and value gradients from an already executed zero-terminal scan.
 
     Returns:
         Seven input gradients, cast to their original dtypes.
@@ -275,9 +284,14 @@ def finish_kda_native_backward(ctx: Any, saved_tensors: tuple, grad: torch.Tenso
      query_rstd, key_rstd, beta, hidden, v_new) = saved
     packed = bool(ctx.native_metadata)
 
-    hidden_grad, _, dv_scan = ops.chunk_gated_delta_rule_bwd_dhu(
-        qg, kg, weights, grad, dv_local_head, ctx.scale, 64,
-        gK=gk, h0=None, dht=terminal, use_exp2=True, **ctx.native_metadata)
+    if local_scan is None:
+        hidden_grad, _, dv_scan = ops.chunk_gated_delta_rule_bwd_dhu(
+            qg, kg, weights, grad, dv_local_head, ctx.scale, 64,
+            gK=gk, h0=None, dht=terminal, use_exp2=True, **ctx.native_metadata)
+    else:
+        if terminal is not None:
+            raise ValueError("Cannot reuse a zero-terminal scan with an incoming gradient")
+        hidden_grad, dv_scan = local_scan
     dq, dk, dv, dbeta, dgate, da_log, ddt_bias = ops.chunk_kda_bwd_finalize(
         *(_native_backward_view(tensor, packed)
           for tensor in (query, key, value, gk, gate, beta)),

@@ -1,0 +1,145 @@
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
+"""Opt-in Ascend 950 CCU Direct transport. No vendor runtime is loaded on import."""
+from __future__ import annotations
+
+import ctypes
+from pathlib import Path
+from typing import Any
+
+import torch
+import torch.distributed as dist
+
+
+def _check(status: int) -> None:
+    if status:
+        raise RuntimeError(f"KDA CCU transport failed with status {status}")
+
+
+def _load_bridge(path: str) -> Any:
+    library = ctypes.CDLL(str(Path(path).resolve(strict=True)))
+    library.root_bytes.argtypes = []
+    library.bootstrap.argtypes = [ctypes.c_void_p]
+    library.init_lanes.argtypes = [ctypes.c_void_p] + [ctypes.c_int] * 4
+    library.move_packet.argtypes = [ctypes.c_int] * 3 + [ctypes.c_uint64] * 3
+    library.close_lanes.argtypes = []
+    return library
+
+
+class KDACcuTransport:
+    """One caller-owned CCU communicator per process, shared across layers on one NPU stream.
+
+    All members of the control group construct and close the transport in matching order.
+    Keep this object alive through checkpoint replay and the last backward.
+    """
+
+    def __init__(self, control_group: Any, library_path: str, *, layer: int = 1) -> None:
+        """Bind an explicitly built bridge to the current NPU and ordered host group.
+
+        Args:
+            control_group: Gloo group spanning two to eight devices on the same UB fabric.
+            library_path: Path to the trusted libkda_ccu.so built by examples/torch/kda_ccu.
+            layer: HCCL rank-graph layer containing UB CTP links.
+        """
+        if dist.get_backend(control_group) != "gloo":
+            raise ValueError("CCU bootstrap needs a Gloo control group")
+        self._group = control_group
+        self._peers = tuple(dist.get_process_group_ranks(control_group))
+        rank = dist.get_rank(control_group)
+        if not 2 <= len(self._peers) <= 8 or not 0 <= rank < len(self._peers):
+            raise ValueError("The CCU bridge requires membership in a two to eight rank control group")
+        if not isinstance(layer, int) or isinstance(layer, bool) or layer < 0:
+            raise ValueError("Expected a non-negative HCCL graph layer")
+        self._rank = rank
+        self._device = torch.device("npu", torch.npu.current_device())
+        self._stream = torch.npu.current_stream().stream_id
+        self._api = _load_bridge(library_path)
+        root = ctypes.create_string_buffer(self._api.root_bytes())
+        if rank == 0:
+            _check(self._api.bootstrap(root))
+        data = [root.raw if rank == 0 else None]
+        dist.broadcast_object_list(data, src=self._peers[0], group=control_group)
+        root.raw = data[0]
+        status = self._api.init_lanes(root, rank, len(self._peers), layer, 1)
+        if status:
+            raise RuntimeError(f"Cannot initialize CCU channels (status {status}). Check UB CTP connectivity "
+                               "and set HCCL_OP_EXPANSION_MODE=CCU_SCHED before launching the workers.")
+        dist.barrier(group=control_group)
+
+    def validate(self, ranks: tuple[int, ...], device: torch.device) -> None:
+        """Reject unsupported stream or mesh mappings before the first receive credit.
+
+        Args:
+            ranks: Ordered global ranks of this state group.
+            device: Device used by the local state producer.
+        """
+        if self._api is None or device != self._device or self._stream != torch.npu.current_stream().stream_id:
+            raise RuntimeError("CCU transport is closed or on a different NPU stream")
+        if len(set(ranks)) != len(ranks) or self._peers[self._rank] not in ranks:
+            raise ValueError("Invalid CCU state group membership")
+        local = tuple(self._peers.index(rank) for rank in ranks)
+        for distance in (1, 2, 4):
+            if any(abs(a - b) not in (1, 2, 4) for a, b in zip(local, local[distance:])):
+                raise ValueError("CCU peers must be reachable at distances 1, 2 or 4")
+
+    def _move(self, operation: int, peer: int, index: int, data: torch.Tensor | None) -> None:
+        if self._api is None or self._stream != torch.npu.current_stream().stream_id:
+            raise RuntimeError("CCU requires an open transport on the bound stream")
+        local = self._peers.index(peer)
+        if abs(local - self._rank) not in (1, 2, 4) or not 0 <= index < 8:
+            raise ValueError("Invalid CCU peer or packet number")
+        if data is None:
+            pointer = length = 0
+        else:
+            if data.dtype != torch.float32 or not data.is_contiguous() or data.device != self._device:
+                raise ValueError("CCU requires contiguous FP32 packets on the bound device")
+            pointer, length = data.data_ptr(), data.nbytes
+        _check(self._api.move_packet(operation, local, index, pointer, length, index * length))
+
+    def post(self, source: int, buffer: torch.Tensor) -> None:
+        """Offer the full receive buffer once per transfer.
+
+        Args:
+            source: Global rank writing the remote state.
+            buffer: Contiguous destination for one complete state or map.
+        """
+        self._move(0, source, 0, buffer)
+
+    def send(self, destination: int, packet: torch.Tensor, index: int = 0) -> None:
+        """Write an equal-size packet and signal completion in stream order.
+
+        Args:
+            destination: Global rank of the receiver.
+            packet: Contiguous FP32 state or map to publish.
+            index: Zero-based packet number within this transfer.
+        """
+        self._move(1, destination, index, packet)
+
+    def wait(self, source: int, index: int = 0) -> None:
+        """Order consumers after the requested packet's notification.
+
+        Args:
+            source: Global rank writing the remote state.
+            index: Zero-based packet number within this transfer.
+        """
+        self._move(2, source, index, None)
+
+    def close(self) -> None:
+        """Collectively release channels after all KDA uses of this provider."""
+        if self._api is not None:
+            torch.npu.synchronize(self._device)
+            dist.barrier(group=self._group)
+            _check(self._api.close_lanes())
+            self._api = None

@@ -57,7 +57,8 @@ means Ulysses + P2P. The family defaults `chunk_size` to 64; fused backends requ
 | Parameter | Default | Meaning and constraints |
 |------|--------|------------|
 | `backend` | `eager` | Local KDA backend. Local and pure-U execution support `eager`; P2P, AG, sparse AllToAllV, grouped AG, RD, and their Ulysses combinations support `triton` and `ascendc`. |
-| `state_cp_method` | `p2p` | State CP method: `p2p`, `allgather`, `alltoallv`, `grouped_allgather_p2p`, or `recursive_doubling`. |
+| `state_cp_method` | `p2p` | Choose `p2p`, `allgather`, `alltoallv`, `grouped_allgather_p2p`, `recursive_doubling`, or `direct_rd`. |
+| `overlap_ulysses` | `false` | Overlap the five input exchanges and their inverses with independent branches for explicit U greater than one. |
 | `p2p_head_chunks` | `1` | Ascend C state P2P only: relay H/dH in this many head packets. Prepare and S/M/G/N production retain the full local head count. Packet count must not exceed heads after TP/Ulysses; uneven head partitions are allowed. |
 | `ulysses_degree` | `1` | U, a positive integer dividing CP size; both query/key and value head counts must be divisible by U. |
 | `allgather_group_size` | `1` | g, the number of state ranks per within-group AllGather, which must divide R. Used only for `grouped_allgather_p2p`; pure `allgather` gathers the full R group automatically and leaves this at 1. |
@@ -82,6 +83,114 @@ The grouped protocol reduces to P2P at `g=1` and to AG at `g=R`.
 Legacy wrappers have been removed. Migrate their configuration to the complete module family.
 Choose convolution independently with `conv_backend`, and use `input_layout: TH` for flat packed tokens.
 `ulysses_degree: null` selects pure-U scheduling with convolution after head exchange; integer `U=P` preserves pre-exchange halo/convolution.
+
+## Experimental scheduling
+
+With Ascend C, `state_cp_method="direct_rd"` computes the exclusive prefix directly and avoids the final neighbor
+shift. Forward and backward use mirrored document order. The leading and trailing documents determine incoming
+and outgoing edges independently. A packet covering the document start only needs its state. The default transport
+uses the existing HCCL group and supports `reuse_cp_state_on_recompute=True`. Reordering products may change rounding.
+
+Optionally call `layer.bind_direct_rd(transport, early=True, shard_group=group)` after parallel binding and before
+the first forward. Keep these caller-owned resources alive through the last backward. The provider implements
+`validate/post/send/wait` with global ranks and guarantees stream ordering and visibility. Early publication offers
+receive buffers before local computation and can help with skewed documents. Use matching schedules on every rank.
+Without a provider, batch P2P is used and early publication is unavailable. An optional shard group must form a
+contiguous block in state rank order. Its width must be a power of two dividing both group size and local value
+heads. Sharding supports batch-one dense inputs and packed documents on contiguous equal-length ranks.
+Each group plans the incoming head and outgoing tail documents independently. Within a group, reset at document
+boundaries and use only the tail state after a reset inside a rank. Groups without any cross-rank dependencies
+skip both local exchanges. Every member of an active group participates, including ranks without a consumer.
+For short documents, omit the shard group to use pruned Direct RD. Local two-segment modes still require dense input.
+
+With `local_state_mode="single"`, an opt-in configuration is
+`layer.bind_direct_rd(shard_group=group, document_routing=True, direct_endpoints=True)`.
+Both switches default to false and can be set independently. With `document_routing`, a single document keeps
+the configured width. A packed call uses sharding only if a document spans at least three ranks and crosses
+a group boundary. Otherwise it runs pruned RD on the original state group. All ranks must supply the same
+global offsets. This rule uses precreated groups, preserves token order and does no timing-based selection.
+
+Let D count the state ranks spanned by one document. Flat Direct RD computes each rank's exclusive
+entry over distances 1, 2, 4 and so on, in at most ⌈log₂ D⌉ rounds. D=1 needs no transfer. D=2 needs
+one A-to-B transfer in forward and one B-to-A transfer in backward. Ulysses and local sharding have
+separate communication costs.
+
+With `direct_endpoints`, a flat batch-one sender with exactly one state-only edge and no incoming dependency
+uses the local scan's final state or initial gradient, skipping the separate S/M or G/N computation.
+Each direction is checked independently. A rank receiving one document and sending another still computes
+its summary. Rounding may change. The backward zero initial state scales with the local fragment count.
+A checkpoint cache hit still skips the forward exchange and preserves the regular backward communication.
+
+For an isolated pair, A starts with zero state. Its `H_out = S + M H_in` equals the final state of
+the local scan. Send the last FwdH state and reuse the same local scan outputs. B starts backward with a
+zero terminal gradient, so the first entry gradient from Dhu can be sent directly to A. With 96 heads
+and 128 × 128 FP32 states this still sends 6 MiB per direction. A rank also receiving another document
+in the same direction keeps the normal summary path even when D=2.
+
+With `direct_endpoints="all_starts"`, an origin may reuse one H at several doubling distances if it has
+no incoming dependency and every send needs only the state. Backward mirrors this rule for dH.
+Interior ranks typically still need M or N. For a document crossing eight ranks, Direct RD computes
+the entry at distances 1, 2 and 4. The last round carries only states. Direct RD eliminates the final
+neighbor shift. Reusing the native exit does not change that round count.
+
+The first forward in a HyperParallel checkpoint saves a copy of the external entry after the exchange.
+A zero entry can be recorded as absent. A matching replay bypasses S/M and the forward state exchange
+while still computing preparation, the local scan and output. G/N still depends on the upstream gradient.
+The cache belongs to that checkpoint invocation and is never shared across microbatches or updates.
+
+When independent documents may be reordered, use the [packing example](../../examples/torch/kda_cp/packing.py)
+on complete CPU rows before `TextParallelBatch`. Keep token IDs, shifted targets, positions and masks aligned.
+Rebuild global `cu_seq_lens` and use the same permutation at each source. RD pruning alone preserves input order.
+The [Ascend 950 CCU example](../../examples/torch/kda_ccu/README.md) shows both a packet chain and Direct RD.
+
+For explicit `ulysses_degree` greater than one, set `overlap_ulysses=True` to launch Q, K, V, gate and beta
+exchanges as each branch becomes ready. Dense training waits after the output gate and launches the inverse
+transfers in reverse order. This requires full first-order backward. Partial gradient requests that prune a branch
+are unsupported. Packed calls retain their existing schedule. The implicit post-exchange convolution path with
+`ulysses_degree=None` is incompatible with this option.
+
+### Optional local state and convolution schedules
+
+For an eight-rank chronological state group, reuse its existing process group for summary head sharding.
+For a larger state mesh, bind the corresponding contiguous eight-rank subgroup in the same order on each rank.
+RD connects the subgroups.
+
+```python
+from hyper_parallel.components.modules import KimiDeltaAttention
+
+layer = KimiDeltaAttention(
+    module=source, context={"cp_size": 8}, backend="ascendc",
+    state_cp_method="direct_rd", local_state_mode="split_backward",
+    reuse_cp_state_on_recompute=True,
+    fused_output_gate=True, optimize_conv_halo=True,
+)
+layer.bind_parallel(binding)
+layer.bind_direct_rd(shard_group=layer.state_mesh.get_group())
+```
+
+| `local_state_mode` | Schedule | Maximum extra states per rank with checkpoint entry reuse |
+|---|---|---|
+| `single` (default) | One continuous local window | One |
+| `split_backward` | Split only G/N production, compose in reverse order and keep a single forward and Dhu | One |
+| `two_segments` | Split both directions and preserve the state across the midpoint | One, recompute the first summary on replay |
+| `two_segments` with `cache_segment_boundary=True` | Reuse both initial states on replay | Two |
+| `dual_cp` | Split locally after Ulysses with K equal windows and true boundary dependencies | One, or K with boundary caching |
+
+One FP32 entry occupies `4 × H_local × 128 × 128` bytes. Entry reuse applies within a HyperParallel checkpoint
+scope and saves no projected activations. Splitting requires Ascend C direct RD and a dense B=1 sequence.
+Use `single` for packed documents. The default split has K=2. With `local_state_mode="dual_cp"`, set
+`local_segments` to 2, 4, 8 or 16. After Ulysses, T must be divisible by 64 × K and H_local × K must not exceed 256.
+Pairwise composition produces one rank summary. The returned entry seeds a local scan that supplies all window
+boundaries. Backward composes in reverse order. Splitting can change rounding. Compact replay rebuilds the
+first K−1 local summaries. Pure Ulysses can use local splitting without creating another state group.
+For example, CP8 with `ulysses_degree=2, overlap_ulysses=True, local_state_mode="dual_cp", local_segments=4`
+uses a state group of four ranks.
+
+`fused_output_gate=True` selects FLA Triton-Ascend per-head RMSNorm with a sigmoid gate and the source weight
+and epsilon. KimiRMSNormGated and existing sigmoid FLA FusedRMSNormGated modules are supported.
+`optimize_conv_halo=True` applies gradients only at the affected boundaries for pre-exchange Ascend C
+convolutions. It supports dense and packed first-order training and requires `overlap_ulysses=False`.
+Both flags default to false.
 
 ## Input and Mesh Constraints
 

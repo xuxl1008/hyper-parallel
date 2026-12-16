@@ -63,6 +63,50 @@ def validate_conv_backend(backend: str) -> str:
     return backend
 
 
+def ascendc_conv_forward(inputs: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None,
+                         offsets: tuple[int, ...] | None) -> tuple[torch.Tensor, tuple]:
+    """Run the public convolution and return the tensors needed by its joint SiLU backward.
+
+    Args:
+        inputs: Validated BSC inputs including history.
+        weight: Depthwise convolution parameter in C1W order.
+        bias: Optional per-channel bias.
+        offsets: Local document boundaries including history, or None for dense batches.
+    """
+    # Ordinary framework imports must not load the optional NPU operator package.
+    from fla_npu.ops.ascendc import causal_conv1d_fn  # pylint: disable=import-outside-toplevel
+
+    op_inputs = inputs if offsets is None else inputs.reshape(-1, inputs.shape[-1])
+    op_inputs = op_inputs.contiguous()
+    op_weight = weight[:, 0].transpose(0, 1).contiguous()
+    cpu_offsets = None if offsets is None else torch.tensor(offsets, dtype=torch.int64, device="cpu")
+    preactivation = causal_conv1d_fn(
+        op_inputs, op_weight, bias, conv_states=None, activation=None,
+        query_start_loc_cpu=cpu_offsets, head_num=0,
+    )
+    return F.silu(preactivation).reshape_as(inputs), (op_inputs, op_weight, preactivation, cpu_offsets)
+
+
+def ascendc_conv_backward(saved: tuple, grad_output: torch.Tensor, has_bias: bool) -> tuple:
+    """Return fresh input, weight and optional bias gradients for one native convolution.
+
+    Args:
+        saved: Four tensors or optional offsets from ascendc_conv_forward.
+        grad_output: BSC gradient including any zero prefix.
+        has_bias: Whether a bias was used in forward.
+    """
+    # Load the optional backward operator only when the model needs gradients.
+    from fla_npu.ops.ascendc import causal_conv1d_bwd  # pylint: disable=import-outside-toplevel
+
+    inputs, weight, preactivation, cpu_offsets = saved
+    grad_input, grad_weight, grad_bias, _ = causal_conv1d_bwd(
+        x=inputs, y=preactivation, weight=weight, dy=grad_output.reshape_as(inputs).contiguous(),
+        query_start_loc=cpu_offsets, activation=1, input_layout="BSND" if cpu_offsets is None else "TND",
+    )
+    return (grad_input.reshape_as(grad_output), grad_weight.transpose(0, 1).unsqueeze(1).contiguous(),
+            grad_bias if has_bias else None)
+
+
 class _AscendCConvolution(torch.autograd.Function):
     """Shared dense/packed convolution with joint SiLU and convolution backward."""
 
@@ -83,22 +127,10 @@ class _AscendCConvolution(torch.autograd.Function):
             bias: Optional channel bias.
             offsets: Packed document boundaries, or None for independent dense samples.
         """
-        # Optional native operators must not be loaded by ordinary framework imports.
-        from fla_npu.ops.ascendc import causal_conv1d_fn  # pylint: disable=import-outside-toplevel
-
-        op_inputs = inputs if offsets is None else inputs.reshape(-1, inputs.shape[-1])
-        op_inputs = op_inputs.contiguous()
-        op_weight = weight[:, 0].transpose(0, 1).contiguous()
-        cpu_offsets = None if offsets is None else torch.tensor(offsets, dtype=torch.int64, device="cpu")
-        preactivation = causal_conv1d_fn(
-            op_inputs, op_weight, bias, conv_states=None, activation=None,
-            query_start_loc_cpu=cpu_offsets, head_num=0,
-        )
-        ctx.save_for_backward(op_inputs, op_weight, preactivation, cpu_offsets)
-        ctx.input_shape = tuple(inputs.shape)
+        output, saved = ascendc_conv_forward(inputs, weight, bias, offsets)
+        ctx.save_for_backward(*saved)
         ctx.has_bias = bias is not None
-        ctx.input_layout = "BSND" if offsets is None else "TND"
-        return F.silu(preactivation).reshape_as(inputs)
+        return output
 
     @staticmethod
     def backward(
@@ -110,21 +142,7 @@ class _AscendCConvolution(torch.autograd.Function):
             ctx: Autograd context holding this call's forward tensors and layout.
             grad_output: Gradient of the activated convolution output.
         """
-        # Keep the optional native dependency lazy in backward as well as forward.
-        from fla_npu.ops.ascendc import causal_conv1d_bwd  # pylint: disable=import-outside-toplevel
-
-        inputs, weight, preactivation, cpu_offsets = ctx.saved_tensors
-        grad_input, grad_weight, grad_bias, _ = causal_conv1d_bwd(
-            x=inputs, y=preactivation, weight=weight,
-            dy=grad_output.reshape_as(inputs).contiguous(),
-            query_start_loc=cpu_offsets, activation=1, input_layout=ctx.input_layout,
-        )
-        return (
-            grad_input.reshape(ctx.input_shape),
-            grad_weight.transpose(0, 1).unsqueeze(1).contiguous(),
-            grad_bias if ctx.has_bias else None,
-            None,
-        )
+        return (*ascendc_conv_backward(ctx.saved_tensors, grad_output, ctx.has_bias), None)
 
 
 def _with_history(
@@ -214,6 +232,32 @@ def _validate_fused_history(
         raise ValueError("Fused convolution halo must match the input dtype and device.")
 
 
+def prepare_ascendc_conv(inputs: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None,
+                          info: PackedSequenceInfo | None, halo: torch.Tensor | None,
+                          dilation: int) -> tuple[torch.Tensor, tuple[int, ...] | None, int]:
+    """Validate the native convolution ABI and prepend only same-document history.
+
+    Args:
+        inputs: Local BSC activations.
+        weight: C1W convolution parameter.
+        bias: Optional per-channel bias.
+        info: Local packed interval or None for dense batches.
+        halo: Full preceding rank tail, or None.
+        dilation: Dilation of the source convolution.
+    """
+    if inputs.device.type != "npu" or dilation != 1:
+        raise ValueError("AscendC convolution requires NPU tensors and dilation=1.")
+    _validate_fused_inputs(inputs, weight, bias, info, halo)
+    width = weight.shape[-1]
+    if width not in (2, 3, 4) or inputs.shape[-1] % 16:
+        raise ValueError("AscendC convolution requires width 2/3/4 and channels divisible by 16.")
+    if inputs.dtype not in (torch.bfloat16, torch.float16):
+        raise ValueError("AscendC convolution requires BF16 or FP16 activations.")
+    if weight.dtype != inputs.dtype or (bias is not None and bias.dtype != inputs.dtype):
+        raise ValueError("AscendC convolution requires matching input/weight/bias dtypes; no implicit cast.")
+    return _with_history(inputs, halo, info, width)
+
+
 def fused_causal_conv1d(
     inputs: torch.Tensor,
     weight: torch.Tensor,
@@ -256,19 +300,12 @@ def fused_causal_conv1d(
         raise ValueError("Fused convolution requires dilation=1.")
     if inputs.device.type != "npu":
         raise ValueError("Fused convolution currently supports NPU tensors only.")
-    _validate_fused_inputs(inputs, weight, bias, info, halo)
-    width = weight.shape[-1]
-    if backend == "ascendc":
-        if width not in (2, 3, 4) or inputs.shape[-1] % 16:
-            raise ValueError("AscendC convolution requires width 2/3/4 and channels divisible by 16.")
-        if inputs.dtype not in (torch.bfloat16, torch.float16):
-            raise ValueError("AscendC convolution requires BF16 or FP16 activations.")
-        if weight.dtype != inputs.dtype or (bias is not None and bias.dtype != inputs.dtype):
-            raise ValueError("AscendC convolution requires matching input/weight/bias dtypes; no implicit cast.")
-    extended, offsets, prefix = _with_history(inputs, halo, info, width)
     if backend == "triton":
+        _validate_fused_inputs(inputs, weight, bias, info, halo)
+        extended, offsets, prefix = _with_history(inputs, halo, info, weight.shape[-1])
         output = _triton_convolution(extended, weight, bias, info, offsets, halo is None)
     else:
+        extended, offsets, prefix = prepare_ascendc_conv(inputs, weight, bias, info, halo, dilation)
         output = _AscendCConvolution.apply(extended, weight, bias, offsets)
     return output[:, prefix:]
 

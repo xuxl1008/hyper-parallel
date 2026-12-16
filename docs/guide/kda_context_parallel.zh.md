@@ -57,7 +57,8 @@ CP 总大小由训练的并行配置决定。`state_cp_method` 只选择状态 C
 | 参数 | 默认值 | 含义与约束 |
 |------|--------|------------|
 | `backend` | `eager` | 本地 KDA 后端。本地与纯 Ulysses 支持 `eager`；P2P、AG、分组 AG、RD 及其 Ulysses 组合支持 `triton` 和 `ascendc`。 |
-| `state_cp_method` | `p2p` | 状态 CP 方式，可选 `p2p`、`allgather`、`alltoallv`、`grouped_allgather_p2p`、`recursive_doubling`。 |
+| `state_cp_method` | `p2p` | 状态 CP 方式，可选 `p2p`、`allgather`、`alltoallv`、`grouped_allgather_p2p`、`recursive_doubling`、`direct_rd`。 |
+| `overlap_ulysses` | `false` | 显式 U 大于 1 时，将五路输入的交换及逆交换和各分支计算重叠。 |
 | `p2p_head_chunks` | `1` | Ascend C 状态 P2P 按 head 对 H/dH 分包；不切分 Prepare、S/M/G/N，支持不等宽包，包数不超过 TP/U 后本地 heads。 |
 | `ulysses_degree` | `1` | U；正整数，必须整除 CP 大小，且 query/key head 数和 value head 数都必须能被 U 整除。 |
 | `allgather_group_size` | `1` | g；每个组内 AllGather 包含的状态 rank 数，必须整除 R。仅用于 `grouped_allgather_p2p`；纯 `allgather` 自动收集整个 R 组，此项保持1。 |
@@ -81,6 +82,102 @@ CP8 的常用组合：
 旧 wrapper 已删除；配置统一迁移为完整模块族替换。
 `conv_backend` 独立选择卷积；`input_layout: TH` 声明 flat TND 的 token 轴。纯 Ulysses 可使用
 `ulysses_degree: null`，采用交换后卷积；整数 `U=P` 保留交换前 halo/卷积调度，详见模块族说明。
+
+## 实验性调度
+
+Ascend C 状态 CP 支持 `state_cp_method="direct_rd"`。它沿倍增距离直接计算外部入口，省去末尾的相邻转发。
+正反向使用镜像文档顺序。头、尾文档的收发边独立裁剪。覆盖文档起点的消息只发状态。
+默认沿用已绑定的 HCCL 状态组，支持 `reuse_cp_state_on_recompute=True`。改变乘加结合顺序可能改变舍入。
+
+可以在 `bind_parallel` 后、第一次前向前调用
+`layer.bind_direct_rd(transport, early=True, shard_group=group)`。资源由调用者创建并保持到所有反向完成。
+传输提供方按全局 rank 实现 `validate/post/send/wait`，负责按流排序和接收缓冲的可见性。
+`early` 会在本地摘要准备前发布接收区，建议结合文档偏斜情况实测。所有 rank 必须选择一致的传输和调度。
+未提供 transport 时使用 batch P2P，不能提前发布。可选的分片组需要按状态组顺序连续分块，组宽为
+同时整除状态组大小和本地 value head 数的 2 的幂。分片支持 B=1 的连续序列和等长连续分片的多文档 TND。
+组间 RD 按整组覆盖的 token 区间分别规划首、尾文档。组内遇到新文档时清空入口，卡内重置后只使用尾文档的状态。
+整组没有跨卡依赖时跳过两次组内交换。其他情况下，组内所有成员都要参加交换，即使某张卡没有接收方。
+文档较短时可以省略分片组，直接使用按文档裁剪的 RD。局部两段计算依然只支持单篇 dense 输入。
+
+在 `local_state_mode="single"` 下可显式调用
+`layer.bind_direct_rd(shard_group=group, document_routing=True, direct_endpoints=True)`。
+两个开关独立，默认均关闭。组宽由预先绑定的 `group` 决定。开启 `document_routing` 后，
+单篇序列保留配置的组宽。多篇输入仅在有文档跨越组间边界且覆盖至少三个 rank 时使用分片，
+否则直接在原状态组上做裁剪 RD。所有 rank 必须传入相同的全局文档边界。该规则不重排 token，
+不在前向创建通信组，也不根据实测耗时选择算法。
+
+用 D 表示一篇文档实际覆盖的状态 rank 数。平坦 Direct RD 沿距离 1、2、4 等直接计算每个 rank 的入口，
+最长依赖为 ⌈log₂ D⌉ 轮。D=1 时无收发。D=2 时前向只需从 A 到 B 一跳，反向从 B 到 A 一跳。
+组内分片及 Ulysses 的通信另计。
+
+开启 `direct_endpoints` 后，B=1 的非分片路径逐方向检查依赖。只发一次状态、且本方向无接收的 rank
+使用原生局部扫描返回的末状态或入口梯度，省去单独计算 S/M 或 G/N。在同一方向既收又发的 rank
+仍需生成摘要。直出改变了舍入路径，可能带来小量数值差异。多文档的反向零初态按本地片段数分配。
+缓存命中时重算仍复用前向入口，反向通信正常执行。
+
+例如，只有一篇连续文档跨 A、B 两卡时，A 的入口为零，`H_out = S + M H_in` 直接等于局部扫描的末状态。
+A 取 FwdH 的最后一项发送，继续使用同一次扫描的局部结果。B 的反向末端梯度为零，
+从 Dhu 取得第一项入口梯度发送给 A。H96、128 × 128、FP32 时每个方向仍发送 6 MiB。
+即使 D=2，同一卡上若还需接收另一篇文档的状态，当前实现也会保守地生成摘要。
+
+`direct_endpoints="all_starts"` 还允许无上游依赖的文档起点将同一个 H 发往多个倍增距离。
+要求每条出边都只需状态，本 rank 无接收。反向在镜像顺序下检查 dH。跨三卡以上的中间 rank
+通常仍需 M 或 N。单篇跨八卡时，Direct RD 直接在距离 1、2、4 上求入口，最大距离的消息
+只携带状态，省去普通 RD 的相邻转发。该选项不减少 RD 轮次。
+
+入口缓存属于每次 HyperParallel checkpoint 调用。首次前向会按需计算摘要并复制外部入口 H，
+零入口可记录为空。重放命中时跳过 S/M 和正向状态交换，仍执行 prepare、局部扫描和输出。
+反向 G/N 取决于上游梯度，仍按实际依赖生成。缓存不会跨微批或优化器步骤复用。
+
+对于在数据端允许重排的独立文档，参见[打包示例](../../examples/torch/kda_cp/packing.py)。
+在完整的 CPU 行上移动已按文档移位的标签、位置、掩码及 token，重建全局 `cu_seq_lens`，
+再交给 `TextParallelBatch`。各源 rank 必须选择同一排列。只启用 RD 裁剪无需改动数据。
+可选的 [Ascend 950 CCU 示例](../../examples/torch/kda_ccu/README.md) 展示四包单边链和直接 RD 两种绑定。
+
+显式设置 `ulysses_degree` 大于 1 并启用 `overlap_ulysses=True` 后，dense 训练按 Q、K、V、门控和
+β 的顺序提交异步交换，计算输出门控后才消费。反向按相反顺序提交。要求完整的一阶反向，
+不支持裁剪分支的局部梯度请求。带文档元数据的输入保留原调度。原有 `ulysses_degree=None` 交换后卷积不适用。
+
+### 局部状态与卷积的可选优化
+
+下面以一个按时间排序的八卡状态组为例。直接使用已经绑定的组即可在组内按 head 分片摘要。
+大于八卡时，分别绑定各自连续的八卡子组，子组的进程顺序应与状态组一致，组间仍走 RD。
+
+```python
+from hyper_parallel.components.modules import KimiDeltaAttention
+
+layer = KimiDeltaAttention(
+    module=source, context={"cp_size": 8}, backend="ascendc",
+    state_cp_method="direct_rd", local_state_mode="split_backward",
+    reuse_cp_state_on_recompute=True,
+    fused_output_gate=True, optimize_conv_halo=True,
+)
+layer.bind_parallel(binding)
+layer.bind_direct_rd(shard_group=layer.state_mesh.get_group())
+```
+
+| `local_state_mode` | 执行范围 | 启用入口复用时各 rank 额外保留的上限 |
+|---|---|---|
+| `single`（默认） | 按一个连续窗口计算 | 1 个入口 |
+| `split_backward` | 只把反向 G/N 分成两段，按相反顺序合并，保留单段前向及 Dhu | 1 个入口 |
+| `two_segments` | 前向和反向各两段，段间保留真实状态依赖 | 1 个入口，重放时再算前半段摘要 |
+| `two_segments` 加 `cache_segment_boundary=True` | 同上，重放时直接使用两个入口 | 2 个入口 |
+| `dual_cp` | Ulysses 后将本地序列分成 K 个等长窗口，保留真实段间依赖 | 默认 1 个入口，显式保存全部时 K 个 |
+
+一个 FP32 入口占 `4 × H_local × 128 × 128` 字节。仅在 HyperParallel 外层 checkpoint 作用域内缓存。
+未缓存投影。分段要求 Ascend C、direct RD、B=1 的单篇密集序列。默认 K=2。
+`local_state_mode="dual_cp"` 支持 `local_segments=2/4/8/16`，要求重排后 T 能被 64 × K 整除
+且 H_local × K ≤ 256。多文档 TND 继续选用 `single`。
+各段摘要通过树形合并形成一个 rank 级摘要。入口返回后按时间顺序恢复各段的起点。
+反向逆序合并。段间保留真实依赖，浮点结合次序可能改变。只存 rank 入口时重放会重建前 K−1 段摘要。
+在纯 Ulysses 下，`dual_cp` 只做本地分段，不创建额外状态组。例如 CP8 配置
+`ulysses_degree=2, overlap_ulysses=True, local_state_mode="dual_cp", local_segments=4`
+时，状态组大小为 4。多层可共享预创建的组和传输资源。
+
+`fused_output_gate=True` 选择 FLA Triton-Ascend 的逐 head RMSNorm 和 sigmoid 门控，沿用原始权重与 epsilon。
+支持框架的 KimiRMSNormGated 和已有的 FLA sigmoid FusedRMSNormGated。默认沿用源模块实现。
+`optimize_conv_halo=True` 使用交换前的 Ascend C 短卷积，在反向把打包的边界梯度加到所属 token，
+支持稠密和 TND 输入及一阶梯度。不能与 `overlap_ulysses=True` 同时使用。两个开关默认均关闭。
 
 ## 输入与 mesh 约束
 

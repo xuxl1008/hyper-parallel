@@ -27,7 +27,7 @@ from hyper_parallel.components.functional.kimi_delta_attention import (
 )
 from hyper_parallel.components.functional.kimi_delta_attention_ascendc import (
     load_kda_native_ops, prepare_kda_native, finish_kda_native_forward, restore_kda_native_backward,
-    prepare_kda_native_backward, finish_kda_native_backward,
+    prepare_kda_native_backward, scan_kda_native_backward, finish_kda_native_backward,
 )
 from hyper_parallel.components.functional.kimi_delta_attention_triton import (
     get_fla_kda_staged_ops, validate_triton_kda_inputs, validate_kda_state_summary,
@@ -1118,12 +1118,13 @@ class _AscendCKDAState(torch.autograd.Function):
         saved = ctx.saved_tensors
         reception = ctx.exchange.receive(saved[12], False)
         saved = restore_kda_native_backward(ctx, saved)
-        gk, weights, qg, kg = saved[4], saved[7], saved[9], saved[10]
-        grad, d_aqk, dv_local_head, dq_raw = prepare_kda_native_backward(ctx, saved, grad_output)
-        terminal, send_handle, outgoing = _exchange_native_gradient(
-            ctx, ops, (gk, qg, kg, weights, grad, dv_local_head), reception)
+        scan_inputs, final_inputs = prepare_kda_native_backward(ctx, saved, grad_output)
+        del saved
+        terminal, send_handle, outgoing = _exchange_native_gradient(ctx, ops, scan_inputs, reception)
         del reception
-        gradients = finish_kda_native_backward(ctx, saved, grad, d_aqk, dv_local_head, dq_raw, terminal)
+        scan = scan_kda_native_backward(ctx, scan_inputs, terminal)
+        del scan_inputs, terminal
+        gradients = finish_kda_native_backward(ctx, final_inputs, scan)
         if send_handle is not None:
             send_handle.wait()
         del outgoing

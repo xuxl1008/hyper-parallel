@@ -233,13 +233,14 @@ def prepare_kda_native_backward(ctx: Any, saved_tensors: tuple, grad_output: tor
 
     Args:
         ctx: Forward context containing scale and local document metadata.
-        saved_tensors: The single unpack of ctx.saved_tensors, shared with finalize.
+        saved_tensors: Tensors restored by restore_kda_native_backward.
         grad_output: Token-major output gradient.
 
     Returns:
-        Head-major dO and the native dAqk, local dV and raw dQ intermediates.
+        Separate inputs for the reverse state scan and gradient finalization.
     """
     ops = load_kda_native_ops()
+    value, gate, a_log, dt_bias = saved_tensors[:4]
     prepared = KDANativePrepared(*saved_tensors[4:-2])
     hidden, v_new = saved_tensors[-2:]
     packed = bool(ctx.native_metadata)
@@ -249,35 +250,48 @@ def prepare_kda_native_backward(ctx: Any, saved_tensors: tuple, grad_output: tor
         *(_native_backward_view(tensor, packed) for tensor in (prepared.aqk, v_new, grad, hidden)), scale=ctx.scale,
         layout="NTD" if packed else "BNSD", chunk_size=64, **ctx.native_metadata)
     dv_local_head = dv_local.unsqueeze(0) if packed else dv_local
-    return grad, d_aqk, dv_local_head, dq_raw
+    # Keep the scan-only allocations out of the much larger finalize working set.
+    scan_inputs = (prepared.gk, prepared.qg, prepared.kg, prepared.w, grad, dv_local_head)
+    final_inputs = (value, gate, a_log, dt_bias, prepared.gk, prepared.akk, prepared.q_hat, prepared.k_hat,
+                    prepared.q_rstd, prepared.k_rstd, prepared.beta_eff, hidden, v_new, d_aqk, dq_raw)
+    return scan_inputs, final_inputs
 
 
-def finish_kda_native_backward(ctx: Any, saved_tensors: tuple, grad: torch.Tensor, d_aqk: torch.Tensor,
-                               dv_local_head: torch.Tensor, dq_raw: torch.Tensor,
-                               terminal: torch.Tensor | None) -> tuple:
-    """Apply dHT and finish native Q/K/V, raw gate and sigmoid gradients.
+def scan_kda_native_backward(ctx: Any, scan_inputs: tuple, terminal: torch.Tensor | None) -> tuple:
+    """Propagate the terminal gradient through the local recurrent states.
+
+    Args:
+        ctx: Forward context containing metadata and scale.
+        scan_inputs: State and gradient operands from prepare_kda_native_backward.
+        terminal: Terminal recurrent-state gradient, or None for zero exit.
+
+    Returns:
+        Hidden-state and value gradients consumed by finalize.
+    """
+    ops = load_kda_native_ops()
+    gk, qg, kg, weights, grad, dv_local_head = scan_inputs
+    hidden_grad, _, dv_scan = ops.chunk_gated_delta_rule_bwd_dhu(
+        qg, kg, weights, grad, dv_local_head, ctx.scale, 64,
+        gK=gk, h0=None, dht=terminal, use_exp2=True, **ctx.native_metadata)
+    return hidden_grad, dv_scan
+
+
+def finish_kda_native_backward(ctx: Any, final_inputs: tuple, scan: tuple) -> tuple:
+    """Finish native Q/K/V, raw gate and sigmoid gradients after the scan.
 
     Args:
         ctx: Forward context containing metadata, scale and original input dtypes.
-        saved_tensors: The reconstructed tuple used by backward prepare, including head-major V/gate.
-        grad: Head-major output gradient.
-        d_aqk: Native intra-chunk coefficient gradient.
-        dv_local_head: Head-major local value gradient before state feedback.
-        dq_raw: Native raw query-gradient intermediate.
-        terminal: Terminal recurrent-state gradient, or None for zero exit.
+        final_inputs: Finalization operands from prepare_kda_native_backward.
+        scan: Hidden-state and value gradients from the reverse state scan.
 
     Returns:
         Seven input gradients, cast to their original dtypes.
     """
     ops = load_kda_native_ops()
-    value, gate, a_log, dt_bias, *saved = saved_tensors
-    (gk, _, akk, weights, _, qg, kg, _, query, key,
-     query_rstd, key_rstd, beta, hidden, v_new) = saved
+    (value, gate, a_log, dt_bias, gk, akk, query, key, query_rstd, key_rstd,
+     beta, hidden, v_new, d_aqk, dq_raw) = final_inputs
+    hidden_grad, dv_scan = scan
     packed = bool(ctx.native_metadata)
-
-    hidden_grad, _, dv_scan = ops.chunk_gated_delta_rule_bwd_dhu(
-        qg, kg, weights, grad, dv_local_head, ctx.scale, 64,
-        gK=gk, h0=None, dht=terminal, use_exp2=True, **ctx.native_metadata)
     dq, dk, dv, dbeta, dgate, da_log, ddt_bias = ops.chunk_kda_bwd_finalize(
         *(_native_backward_view(tensor, packed)
           for tensor in (query, key, value, gk, gate, beta)),
@@ -335,6 +349,9 @@ class _AscendCKDAStages(torch.autograd.Function):
         """
         # Unpack once: non-reentrant checkpoint hooks consume saved tensors.
         saved = restore_kda_native_backward(ctx, ctx.saved_tensors)
-        prepared = prepare_kda_native_backward(ctx, saved, grad_output)
-        gradients = finish_kda_native_backward(ctx, saved, *prepared, None)
+        scan_inputs, final_inputs = prepare_kda_native_backward(ctx, saved, grad_output)
+        del saved
+        scan = scan_kda_native_backward(ctx, scan_inputs, None)
+        del scan_inputs
+        gradients = finish_kda_native_backward(ctx, final_inputs, scan)
         return (*gradients, None, None, None)

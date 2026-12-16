@@ -179,6 +179,13 @@ layer.bind_direct_rd(shard_group=layer.state_mesh.get_group())
 `optimize_conv_halo=True` 使用交换前的 Ascend C 短卷积，在反向把打包的边界梯度加到所属 token，
 支持稠密和 TND 输入及一阶梯度。不能与 `overlap_ulysses=True` 同时使用。两个开关默认均关闭。
 
+可选实验配置 `conv_backend="ascendc_triton_bwd"` 保留 Ascend C 短卷积前向，由 FLA Triton Ascend
+复用前向保存的激活前张量，联合计算 SiLU 和卷积反向。KDA core 和边界交换调度保持不变，
+可配合 `optimize_conv_halo=True` 使用。训练依赖 FLA 的私有接口
+`triton_ascend._launch_bwd_coregrid` 及其 `y_linear` 参数，已在 Ascend 950 的一版 FLA 0.6.0 上验证。
+接口不兼容时反向会报错。需要原生反向时使用 `conv_backend="ascendc"`。
+两个反向实现可能有舍入差异，请按训练任务验证梯度容差。
+
 ## 输入与 mesh 约束
 
 - 当前融合 AG 路径面向 Ascend 上的 BF16 训练，key/value head 维度为 128，使用 lower-bounded gate。

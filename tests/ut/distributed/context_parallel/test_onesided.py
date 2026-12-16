@@ -23,7 +23,7 @@ from hyper_parallel.components.modules.attention.kimi_delta_attention.ccu_transp
 from hyper_parallel.components.modules.attention.kimi_delta_attention.onesided import KDAOneSided
 
 
-def _chain(rank, packets=4):
+def _chain(rank, packets=4, summary_mode="native"):
     ranks = (3, 5, 7)
     mesh = Mock(rank_list=ranks)
     mesh.get_local_rank.return_value = rank
@@ -31,7 +31,7 @@ def _chain(rank, packets=4):
     transport = Mock()
     transport.post.side_effect = lambda _, tensor: tensor.fill_(2.)
     with patch.object(rd, "_RoundExchange", return_value=wire):
-        return KDAOneSided(mesh, transport, 8, packets)
+        return KDAOneSided(mesh, transport, 8, packets, summary_mode=summary_mode)
 
 
 class TestOneSided(TestCase):
@@ -55,12 +55,39 @@ class TestOneSided(TestCase):
                 torch.testing.assert_close(result, torch.full(shape, 2.))
                 scan.transport.post.assert_called_once_with(src, result)
                 calls = scan.transport.method_calls
-                self.assertEqual([call[0] for call in calls[-8:]], ["wait", "send"] * 4)
+                expected = ["send"] * 4 + ["wait"] * 4 if reset else ["wait", "send"] * 4
+                self.assertEqual([call[0] for call in calls[-8:]], expected)
                 for index, call in enumerate(scan.transport.send.call_args_list):
                     peer, packet, part = call.args
                     self.assertEqual((peer, part), (dst, index))
                     value = shift[:, index * 2:index * 2 + 2]
                     torch.testing.assert_close(packet, value if reset else value + 2.)
+
+    def test_scan_state_only_exit(self):
+        """Feature: Scanned one-sided origins.
+        Description: Offer only the constant term at an internal reset and on a continuous span.
+        Expectation: Publish all reset packets before waiting and reject missing dependent maps before posting.
+        """
+        shape = (1, 8, 128, 128)
+        state = torch.randn(shape)
+        with self.assertRaisesRegex(ValueError, "summary_mode"):
+            _chain(1, summary_mode="other")
+        for reverse in (False, True):
+            scan = _chain(1, 4, "scan")
+            plan = rd.build_reset_plan((0, 75, 192), 64, 3, 1, reverse=reverse)
+            self.assertTrue(scan.endpoint_allowed(plan))
+            received = scan.scan_affine(state, plan, shape, reverse)
+            torch.testing.assert_close(received, torch.full_like(received, 2.))
+            calls = scan.transport.method_calls
+            order = ["post"] + ["send"] * 4 + ["wait"] * 4
+            self.assertEqual([call[0] for call in calls[-9:]], order)
+            packets = [call.args[1] for call in scan.transport.send.call_args_list]
+            torch.testing.assert_close(torch.cat(packets, dim=1), state)
+            scan.transport.reset_mock()
+            plan = rd.build_reset_plan((0, 192), 64, 3, 1, reverse=reverse)
+            with self.assertRaisesRegex(ValueError, "summary"):
+                scan.scan_affine(state, plan, shape, reverse)
+            scan.transport.post.assert_not_called()
 
     def test_disconnected_and_bad_packets(self):
         """Feature: One-sided KDA transport.

@@ -22,6 +22,7 @@ import torch
 from hyper_parallel.components.modules import KimiDeltaAttention
 from hyper_parallel.components.modules.attention.kimi_delta_attention import cp_kimi_delta_attention as kda
 from hyper_parallel.components.modules.attention.kimi_delta_attention import cp_recursive_doubling as rd
+from hyper_parallel.components.modules.attention.kimi_delta_attention import direct_rd
 from hyper_parallel.components.modules.attention.kimi_delta_attention.direct_rd import (
     KDAStateDirectRD, direct_steps,
 )
@@ -109,12 +110,12 @@ class TestScanSummaries(unittest.TestCase):
         tokens = torch.ones(1, 1, 64, 128)
         prepared = SimpleNamespace(kg=tokens, w=tokens, u=tokens, gk=tokens)
         states = torch.arange(2.).reshape(2, 1, 1, 1).expand(2, 1, 128, 128)
-        for cut in (13, 51):
+        for cut, forward_length, backward_length in ((13, 64, 13), (32, 64, 32), (51, 13, 64)):
             metadata = kda.local_chunk_metadata((0, cut, 64), 64)
             ops = SimpleNamespace(chunk_fwd_h=Mock(return_value=(None, None, states)))
             packet = kda._reset_tail_map(exchange, ops, prepared, metadata, (cut, 64))
             self.assertEqual(ops.chunk_fwd_h.call_count, 1)
-            self.assertEqual(ops.chunk_fwd_h.call_args.args[0].shape[2], 64 if cut == 13 else 13)
+            self.assertEqual(ops.chunk_fwd_h.call_args.args[0].shape[2], forward_length)
             torch.testing.assert_close(packet[..., :128], states[-1:])
             torch.testing.assert_close(packet[..., 128:], torch.zeros_like(states[-1:]))
             self.assertIsNone(exchange.local_transition)
@@ -122,7 +123,7 @@ class TestScanSummaries(unittest.TestCase):
             ctx = SimpleNamespace(exchange=exchange, head=(0, cut), suffix=1, native_metadata=metadata, scale=1.)
             ops.chunk_gated_delta_rule_bwd_dhu = Mock(return_value=(tokens, states.flip(0), tokens))
             kda._exchange_native_gradient(ctx, ops, (tokens,) * 6, None)
-            self.assertEqual(ops.chunk_gated_delta_rule_bwd_dhu.call_args.args[0].shape[2], 13 if cut == 13 else 64)
+            self.assertEqual(ops.chunk_gated_delta_rule_bwd_dhu.call_args.args[0].shape[2], backward_length)
             torch.testing.assert_close(exchange.exchange.call_args.args[1], packet)
 
 
@@ -203,6 +204,54 @@ class TestDirectRD(unittest.TestCase):
             expected = torch.tensor([0., 1., 2., 0.])
             torch.testing.assert_close(entries[:, 0, 0, 0], expected.flip(0) if reverse else expected)
             torch.testing.assert_close(result, torch.full_like(result, 2.))
+
+    def test_ordered_prefix_with_resets(self):
+        """Feature: Parallel in-block prefix.
+        Description: Compare noncommuting maps to the serial recurrence for packed and continuous blocks.
+        Expectation: Directional cuts clear the correct terms without modifying the exchanged maps.
+        """
+        rng = torch.Generator().manual_seed(87)
+        for width in (2, 4, 8):
+            maps = torch.randn((width, 2, 4, 8), dtype=torch.float64, generator=rng)
+            saved = maps.clone()
+            for reverse in (False, True):
+                for offsets in ((0, 1024), (0, 65, 128, 314, 711, 768, 1024)):
+                    plan = rd.build_reset_plan(offsets, 64, 16, reverse=reverse)
+                    for first in range(0, 16, width):
+                        ranks = range(first, first + width - 1)
+                        exits = [plan.shift_peers(i)[0] is not None for i in ranks]
+                        entry = None
+                        if plan.shift_peers(first)[1] is not None:
+                            entry = torch.randn((1, 2, 4, 4), dtype=maps.dtype, generator=rng)
+                        zero = torch.zeros_like(maps[0, ..., :4])
+                        expected = [entry[0] if entry is not None else zero]
+                        for idx, active in enumerate(exits):
+                            value = maps[idx, ..., :4]
+                            if active and plan.is_transfer_active(first + idx):
+                                value = value + maps[idx, ..., 4:] @ expected[-1]
+                            expected.append(value if active else zero)
+                        prefix = direct_rd._local_prefix(maps, plan, first, exits)
+                        actual = direct_rd._apply_prefix(prefix, entry)
+                        torch.testing.assert_close(actual, torch.stack(expected))
+                        torch.testing.assert_close(maps, saved)
+
+    def test_prefix_configuration(self):
+        """Feature: Prefix stream binding.
+        Description: Select a tree before binding a subgroup or supply an incompatible stream.
+        Expectation: Invalid configurations fail before any receive, and rebinding restores serial defaults.
+        """
+        executor = _executor(0, 8)
+        with self.assertRaisesRegex(ValueError, "shard_group"):
+            executor.configure(None, early=False, shard_group=None, heads=8, parallel_prefix=True)
+        with self.assertRaisesRegex(ValueError, "prefix_stream"):
+            executor.configure(None, early=False, shard_group=None, heads=8, prefix_stream=Mock())
+        with patch("torch.distributed.get_process_group_ranks", return_value=executor.exchange.peers[:4]):
+            group = Mock()
+            executor.configure(None, early=False, shard_group=group, heads=8, parallel_prefix=True)
+            self.assertTrue(executor.parallel_prefix)
+            executor.configure(None, early=False, shard_group=group, heads=8)
+            self.assertFalse(executor.parallel_prefix)
+            self.assertIsNone(executor.prefix_stream)
 
     def test_sharded_disconnected_group(self):
         """Feature: Document-aware Direct RD.

@@ -192,6 +192,14 @@ and epsilon. KimiRMSNormGated and existing sigmoid FLA FusedRMSNormGated modules
 convolutions. It supports dense and packed first-order training and requires `overlap_ulysses=False`.
 Both flags default to false.
 
+Set `conv_backend="ascendc_triton_bwd"` to keep the Ascend C ShortConv forward and use FLA Triton Ascend
+for the joint SiLU and convolution backward. It reuses the preactivation saved by the native forward.
+This experimental setting keeps the KDA core and halo schedule unchanged and supports `optimize_conv_halo=True`.
+Training requires the private FLA `triton_ascend._launch_bwd_coregrid` interface with `y_linear` (tested with
+an FLA 0.6.0 build on Ascend 950). An incompatible interface raises an error on backward. Use
+`conv_backend="ascendc"` to keep the native backward. Check gradient tolerances for your workload because
+the two kernels may round differently.
+
 ## Input and Mesh Constraints
 
 - The current fused AG path targets BF16 training on Ascend, with key/value head dimensions of 128 and a lower-bounded gate.

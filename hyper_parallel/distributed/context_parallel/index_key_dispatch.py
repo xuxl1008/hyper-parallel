@@ -28,6 +28,7 @@ from hyper_parallel.distributed.context_parallel.compressed_document import (
 )
 from hyper_parallel.distributed.context_parallel.indexer_balance import (
     indexer_route_tasks, resolve_indexer_balance_block_size, validate_indexer_hybrid_threshold,
+    validate_worker_order,
 )
 from hyper_parallel.distributed.context_parallel.sequence_dispatch import (
     SequenceDispatchGradient, SequenceDispatchRoute,
@@ -114,21 +115,24 @@ def _validate_key_layout(lengths: tuple[int, ...], size: int, ratio: int) -> Non
         raise ValueError("Index K dispatch requires positive documents and equal contiguous raw CP shards")
 
 
-def _zigzag_key_count(document: tuple, rank: int, local: int, size: int, ratio: int, capacity: int) -> int:
+def _zigzag_key_count(document: tuple, rank: int, local: int, size: int, ratio: int, capacity: int,
+                      worker_order: tuple = ()) -> int:
     """Union one worker's final visible key with its original owner's KL prefix."""
     start, end, _, chunk, remainder, pooled = document
     owner_end = min(end, (rank + 1) * local)
     owner = (owner_end - start) // ratio if max(start, rank * local) < owner_end else 0
+    # The physical rank retains its KL rows. Only selection moves to another worker.
+    worker_id = worker_order[rank] if worker_order else rank
     if chunk:
-        worker = (remainder + (2 * size - rank) * chunk) // ratio
+        worker = (remainder + (2 * size - worker_id) * chunk) // ratio
     else:
-        worker_end = min(pooled + remainder, (rank + 1) * capacity)
-        worker = (worker_end - pooled) // ratio if max(pooled, rank * capacity) < worker_end else 0
+        worker_end = min(pooled + remainder, (worker_id + 1) * capacity)
+        worker = (worker_end - pooled) // ratio if max(pooled, worker_id * capacity) < worker_end else 0
     return max(owner, worker)
 
 
 def _zigzag_send_ranges(documents: tuple, owners: tuple, rank: int, local: int,
-                         ratio: int, capacity: int) -> tuple:
+                         ratio: int, capacity: int, worker_order: tuple = ()) -> tuple:
     """Inspect only documents intersecting this source's physical compressed shard."""
     source_start, source_end = owners[rank:rank + 2]
     sends = []
@@ -137,7 +141,7 @@ def _zigzag_send_ranges(documents: tuple, owners: tuple, rank: int, local: int,
         if peer != rank:
             for document in documents:
                 key_start = document[2]
-                count = _zigzag_key_count(document, peer, local, len(owners) - 1, ratio, capacity)
+                count = _zigzag_key_count(document, peer, local, len(owners) - 1, ratio, capacity, worker_order)
                 first, last = max(key_start, source_start), min(key_start + count, source_end)
                 if first < last or key_start < source_start == source_end < key_start + count:
                     # Preserve the generic route's zero-length intersection for empty owners.
@@ -147,7 +151,7 @@ def _zigzag_send_ranges(documents: tuple, owners: tuple, rank: int, local: int,
 
 
 def _zigzag_key_route(lengths: tuple, boundaries: tuple, keys: tuple, owners: tuple,
-                       rank: int, ratio: int, owner_route: SequenceDispatchRoute) -> tuple:
+                       rank: int, ratio: int, owner_route: SequenceDispatchRoute, worker_order: tuple = ()) -> tuple:
     """Construct an exact zigzag route without materializing every rank's prefixes."""
     size, local = len(owners) - 1, boundaries[-1] // (len(owners) - 1)
     capacity = sum(length % (2 * size) for length in lengths) // size
@@ -158,17 +162,17 @@ def _zigzag_key_route(lengths: tuple, boundaries: tuple, keys: tuple, owners: tu
         pooled += remainder
     requested = []
     for document in documents:
-        count = _zigzag_key_count(document, rank, local, size, ratio, capacity)
+        count = _zigzag_key_count(document, rank, local, size, ratio, capacity, worker_order)
         if count:
             requested.append((document[2], document[2] + count))
     requested = tuple(requested)
     source_start, source_end = owners[rank:rank + 2]
     first, last = bisect_right(keys, source_start) - 1, bisect_left(keys, source_end)
     source_documents = tuple(documents[first:last])
-    sends = _zigzag_send_ranges(source_documents, owners, rank, local, ratio, capacity)
+    sends = _zigzag_send_ranges(source_documents, owners, rank, local, ratio, capacity, worker_order)
     # A complete zigzag pair gives every worker a nonempty prefix (r1/r2).
     # Without any pair, the remainder pool equals the original contiguous Q shards.
-    needs_exchange = owner_route.needs_exchange or (size > 1 and any(item[3] for item in documents))
+    needs_exchange = owner_route.needs_exchange or bool(worker_order) or (size > 1 and any(d[3] for d in documents))
     return sends, requested, needs_exchange
 
 
@@ -228,7 +232,7 @@ def _has_remote_keys(assignments: tuple, keys: tuple, owners: tuple, ratio: int)
 @lru_cache(maxsize=128)
 def index_key_plan(lengths: tuple[int, ...], size: int, rank: int, ratio: int,
                    mode: str = "none", block_size: int | None = None,
-                   zigzag_min_length: int | None = None) -> IndexKeyPlan:
+                   zigzag_min_length: int | None = None, worker_order: tuple = ()) -> IndexKeyPlan:
     """Plan one compact Index K bank shared by Full and Reindex layers.
 
     Args:
@@ -239,6 +243,7 @@ def index_key_plan(lengths: tuple[int, ...], size: int, rank: int, ratio: int,
         mode: none/zigzag/greedy/hybrid query allocation, identical on all consumers.
         block_size: Greedy-pool query block option for greedy/hybrid.
         zigzag_min_length: Hybrid-only minimum original document length.
+        worker_order: Logical selector assigned to each physical CP rank.
 
     Returns:
         A cached metadata plan. It contains no current-step bank values or TopK results.
@@ -252,9 +257,14 @@ def index_key_plan(lengths: tuple[int, ...], size: int, rank: int, ratio: int,
     keys = compressed_document_offsets(boundaries, ratio)
     gradient_route = replace(document_prefix_route(boundaries, local, size, rank, ratio), accumulate_fp32=True)
     if mode == "zigzag":
-        sends, requested, exchange = _zigzag_key_route(lengths, boundaries, keys, owners, rank, ratio, gradient_route)
+        validate_worker_order(worker_order, size, ratio)
+        sends, requested, exchange = _zigzag_key_route(
+            lengths, boundaries, keys, owners, rank, ratio, gradient_route, worker_order,
+        )
     else:
-        assignments, paired = indexer_route_tasks(lengths, size, rank, ratio, mode, block_size, zigzag_min_length)
+        assignments, paired = indexer_route_tasks(
+            lengths, size, rank, ratio, mode, block_size, zigzag_min_length, worker_order,
+        )
         requested = _requested_prefixes(boundaries, keys, gradient_route, assignments[rank], rank, ratio)
         sends = _task_send_ranges(assignments, boundaries, keys, owners, rank, ratio)
         exchange = paired or gradient_route.needs_exchange or _has_remote_keys(assignments, keys, owners, ratio)
@@ -265,6 +275,8 @@ def index_key_plan(lengths: tuple[int, ...], size: int, rank: int, ratio: int,
     owner_offset = (next(offset for start, _, offset in prefixes if start == owner_start)
                     if owner_start < owner_end else 0)
     signature = (lengths, size, rank, ratio, mode, block_size, zigzag_min_length)
+    if worker_order:
+        signature += (worker_order,)
     # Worker selection has no backward. Only the original Q owner's KL prefix contributes dK.
     gradient = SequenceDispatchGradient(gradient_route, owner_offset)
     return IndexKeyPlan(dispatch, prefixes, (owner_start, owner_end, owner_offset), keys[-1], signature, gradient)

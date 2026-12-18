@@ -69,6 +69,26 @@ class TestDsaIndexerKlPrecision(unittest.TestCase):
                 for tensor, gradient in ((query, 2), (key, 3), (weights, 5)):
                     torch.testing.assert_close(tensor.grad, torch.full_like(tensor, gradient * 0.7))
 
+    def test_gradient_only_skips_scalar_but_preserves_seed(self) -> None:
+        """Request the fused VJP without running the expensive diagnostic scalar."""
+        student = tuple(torch.ones(2, 1, 1) for _ in range(3))
+        teacher = torch.zeros(2, 1, 1)
+        stats = torch.zeros(1, 2, 1)
+        ids = torch.zeros(2, 1, 1, dtype=torch.int32)
+
+        def fused(q, k, weight, *_args):
+            return q.sum() * 2 + k.sum() * 3 + weight.sum() * 5
+
+        with patch.object(implementation, "_select_for_call", return_value=implementation._cann_packed_kl), \
+                patch.object(implementation, "fused_packed_kl", side_effect=fused), \
+                patch.object(implementation, "_native_packed_kl") as scalar:
+            gradients = implementation.dsa_indexer_kl_packed_grad(
+                *student, teacher, teacher, ids, stats, stats, teacher, teacher, (2,), (2,), 1., 1., torch.tensor(0.5),
+            )
+            scalar.assert_not_called()
+        for grad, expected in zip(gradients, (1., 1.5, 2.5)):
+            torch.testing.assert_close(grad, torch.full_like(teacher, expected))
+
     def test_native_forward_and_gradients(self) -> None:
         """Check outputs, all differentiable arguments, discrete metadata and input immutability."""
         for dtype in (torch.float32, torch.float16, torch.bfloat16):

@@ -23,6 +23,7 @@ from itertools import accumulate
 from hyper_parallel.distributed.context_parallel.compressed_document import (
     DocumentCompressionPlan, document_compression_plan,
 )
+from hyper_parallel.distributed.context_parallel.indexer_placement import place_indexer_groups
 from hyper_parallel.distributed.context_parallel.index_key_dispatch import IndexKeyPlan, index_key_plan
 from hyper_parallel.distributed.context_parallel.indexer_balance import (
     IndexerRoute, indexer_route, resolve_indexer_balance_block_size, validate_indexer_hybrid_threshold,
@@ -49,6 +50,10 @@ class PackedDocumentPlan:
     query_ends: tuple[int, ...]
     key_ends: tuple[int, ...]
     key_ranges: tuple[tuple[int, int], ...]
+
+    def __post_init__(self) -> None:
+        """Freeze and validate the input lengths once for all layers sharing this plan."""
+        object.__setattr__(self, "lengths", _host_integers(self.lengths, "lengths"))
 
 
 def _validate_document_ends(query_ends: tuple, key_ends: tuple, batch: int, local: int, size: int) -> int:
@@ -125,6 +130,8 @@ class CPBatchPlanConfig:
         zigzag_min_length: Hybrid-only original-document threshold.
         index_k_comm: Whether selection requires a compact Index K dispatch plan.
         main_kv_comm: Whether main attention uses a document-prefix dispatch plan.
+        placement: Keep the default task order or prefer rank/node locality for DSA workers.
+        node_ids: Physical node identifiers ordered by CP rank.
     """
 
     size: int
@@ -136,6 +143,8 @@ class CPBatchPlanConfig:
     zigzag_min_length: int | None = None
     index_k_comm: str = "all_gather"
     main_kv_comm: str = "all_gather"
+    placement: str = "none"
+    node_ids: tuple[int, ...] | None = None
 
     def __post_init__(self) -> None:
         """Normalize static options while rejecting tensors and Boolean dimensions."""
@@ -150,6 +159,16 @@ class CPBatchPlanConfig:
         object.__setattr__(self, "windows", windows)
         object.__setattr__(self, "block_size", resolve_indexer_balance_block_size(self.mode, self.block_size))
         validate_indexer_hybrid_threshold(self.mode, self.zigzag_min_length)
+        if self.placement not in ("none", "rank", "node"):
+            raise ValueError("indexer_placement must be none, rank or node")
+        if self.node_ids is not None:
+            object.__setattr__(self, "node_ids", _host_integers(self.node_ids, "indexer_node_ids", 0))
+            if len(self.node_ids) != self.size:
+                raise ValueError("indexer_node_ids must have one entry per CP rank")
+        if self.placement == "node" and self.node_ids is None:
+            raise ValueError("node placement requires explicit indexer_node_ids in CP group order")
+        if self.placement != "none" and (self.mode == "none" or self.ratios != (1,)):
+            raise ValueError("Indexer placement requires balanced uncompressed DSA tasks")
         if self.main_kv_comm not in ("all_gather", "all_to_all_v"):
             raise ValueError("main_kv_comm must be all_gather or all_to_all_v")
         if self.index_k_comm not in ("all_gather", "all_to_all_v"):
@@ -237,29 +256,33 @@ def _prepare_ratio(boundaries: tuple[int, ...], lengths: tuple[int, ...],
     compression = None
     if ratio > 1 and (local % ratio or any(boundary % ratio for boundary in boundaries)):
         compression = document_compression_plan(boundaries, ratio, local, config.size, config.rank)
+    order = ()
+    if config.placement != "none":
+        order = place_indexer_groups(
+            lengths, config.size, config.mode, config.block_size, config.zigzag_min_length,
+            config.placement, config.node_ids, config.index_k_comm == "all_to_all_v",
+        )
     selection = (lengths, config.size, config.rank, ratio, config.mode, config.block_size,
-                 config.zigzag_min_length)
+                 config.zigzag_min_length, order)
     keys = index_key_plan(*selection) if ratio and config.index_k_comm == "all_to_all_v" else None
     worker = indexer_route(*selection) if ratio and config.mode != "none" else None
     return CPRatioPlan(ratio, main, keys, worker, compression)
 
 
-def prepare_cp_batch(lengths: tuple[int, ...], config: CPBatchPlanConfig) -> CPBatchPlan:
+def prepare_cp_batch(lengths: tuple[int, ...] | PackedDocumentPlan, config: CPBatchPlanConfig) -> CPBatchPlan:
     """Build concrete host routes for a batch without touching a device or collective.
 
     Args:
-        lengths: Natural global document lengths supplied by packing/collation.
+        lengths: Natural global document lengths or a validated packed document plan.
         config: Immutable static context-parallel planning configuration.
 
     Returns:
         A batch-owned plan with concrete worker, Index K, raw/main and compression
         routes. Send-address consumers reuse the prepared host pack caches.
     """
-    lengths = _host_integers(lengths, "lengths")
+    lengths = lengths.lengths if isinstance(lengths, PackedDocumentPlan) else _host_integers(lengths, "lengths")
     if not isinstance(config, CPBatchPlanConfig):
         raise TypeError("config must be CPBatchPlanConfig")
-    if sum(lengths) % config.size:
-        raise ValueError("Global packed length must divide evenly into contiguous CP query shards")
     return _prepared_cp_batch(lengths, config)
 
 
@@ -267,6 +290,8 @@ def prepare_cp_batch(lengths: tuple[int, ...], config: CPBatchPlanConfig) -> CPB
 def _prepared_cp_batch(lengths: tuple[int, ...], config: CPBatchPlanConfig) -> CPBatchPlan:
     """Reuse complete immutable host plans without retaining payloads or device storage."""
     boundaries = (0, *accumulate(lengths))
+    if boundaries[-1] % config.size:
+        raise ValueError("Global packed length must divide evenly into contiguous CP query shards")
     local = boundaries[-1] // config.size
     raw = tuple((window, sliding_window_route(boundaries, local, config.size, config.rank, window))
                 for window in config.windows)

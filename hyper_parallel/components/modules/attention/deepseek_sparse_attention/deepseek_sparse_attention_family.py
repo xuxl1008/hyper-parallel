@@ -33,7 +33,9 @@ from hyper_parallel.models.replacement import module_replacement
 
 def _validate_sparse_cp_options(options: Mapping[str, Any], tp_size: int) -> None:
     """Validate advanced transport/selection independently of parameter sharding."""
-    advanced = (options.get("indexer_load_balance", "none") != "none"
+    advanced = (options.get("early_index_k", False)
+                or options.get("defer_q_absorption", False)
+                or options.get("indexer_load_balance", "none") != "none"
                 or options.get("main_kv_comm", "all_gather") != "all_gather"
                 or options.get("index_k_comm", "all_gather") != "all_gather")
     if advanced and tp_size > 1:
@@ -139,6 +141,10 @@ def DeepseekSparseAttention(  # pylint: disable=invalid-name
     main_kv_comm: str = "all_gather", index_k_comm: str = "all_gather",
     indexer_load_balance: str = "none", indexer_balance_block_size: int | None = None,
     indexer_zigzag_min_length: int | None = None, exclude_indexer_recompute: bool = False,
+    indexer_kl_backward: bool = False, defer_q_absorption: bool = False, overlap_main_kv_backward: bool = False,
+    indexer_placement: str = "none", indexer_node_ids: tuple[int, ...] | None = None,
+    early_index_k: bool = False, relay_index_k: bool = False, overlap_index_k_backward: bool = False,
+    skip_unlogged_kl: bool = False,
 ) -> nn.Module:
     """Build a local or CP member while retaining V3.2 source and checkpoint contracts.
 
@@ -160,6 +166,15 @@ def DeepseekSparseAttention(  # pylint: disable=invalid-name
         indexer_balance_block_size: Greedy/hybrid block length, default 2048.
         indexer_zigzag_min_length: Hybrid long-document threshold.
         exclude_indexer_recompute: Reuse sparse TopK IDs or dense student statistics during HP checkpoint replay.
+        indexer_kl_backward: Defer non-shared TP1 sparse KL inside HP training checkpoints.
+        defer_q_absorption: Run the absorbed Q BMM after submitting CP transfers.
+        overlap_main_kv_backward: Run the deferred KL while main KV gradients return to owners.
+        indexer_placement: Keep the original groups or optimize them for rank or node locality.
+        indexer_node_ids: Physical node ID of each rank, in CP group order.
+        early_index_k: Submit sparse Index K before the main projections.
+        relay_index_k: Deliver each remote Index K row once per destination node.
+        overlap_index_k_backward: Return owner Index K gradients during the absorbed Q BMM backward.
+        skip_unlogged_kl: Skip the extra stable scalar calculation for unobserved sparse KL edges.
 
     Returns:
         Concrete member retaining the requested family and parameter layout.
@@ -173,6 +188,10 @@ def DeepseekSparseAttention(  # pylint: disable=invalid-name
         indexer_load_balance=indexer_load_balance,
         indexer_balance_block_size=indexer_balance_block_size,
         indexer_zigzag_min_length=indexer_zigzag_min_length, exclude_indexer_recompute=exclude_indexer_recompute,
+        indexer_kl_backward=indexer_kl_backward, defer_q_absorption=defer_q_absorption,
+        overlap_main_kv_backward=overlap_main_kv_backward, indexer_placement=indexer_placement,
+        indexer_node_ids=indexer_node_ids, early_index_k=early_index_k, relay_index_k=relay_index_k,
+        overlap_index_k_backward=overlap_index_k_backward, skip_unlogged_kl=skip_unlogged_kl,
     )
 
 

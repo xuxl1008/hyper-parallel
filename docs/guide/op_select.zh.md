@@ -88,6 +88,7 @@ swiglu    standard     native
 |  | `packed_causal_topk` | V3.2 packed 文档内索引 | `cann`, `native` | `native` | `native` |
 | `deepseek_sparse_attention` | `compressed_banks` | V4.1 压缩 KV 稀疏注意力 | `cann`, `native` | `native` | `native` |
 |  | `absorbed_with_stats` | V3.2 稀疏 MLA 与统计量 | `cann`, `native` | `native` | `native` |
+|  | `absorbed_grad` | V3.2 稀疏 MLA 未补齐输出的一阶反向 | `cann`, `native` | `native` | `native` |
 |  | `absorbed_with_parameter_sink` | 带 parameter sink 的稀疏 MLA | `omni`, `native` | `native` | `native` |
 | `dsa_indexer_kl` | `compressed_teacher` | V4.1 压缩 teacher 的 Indexer KL | `cann`, `native` | `native` | `native` |
 |  | `packed_sparse_teacher` | V3.2 packed 稀疏 teacher 的 Indexer KL | `cann`, `native` | `native` | `native` |
@@ -120,7 +121,7 @@ Attention 公共入口与模块目录使用一致的完整名称：`grouped_quer
 - `triton_ascend` 需要 FLA 0.6.0 和 Triton-Ascend 3.6.0 或更高版本。短卷积使用 FLA 的 `causal_conv1d`。GDN 和 KDA 在本地执行和跨卡状态更新中都会调用 FLA 内核。`ascendc` 则需要独立的 `fla_npu.ops.ascendc`，安装 FLA 不会提供这些接口。[KDA 依赖说明](../../hyper_parallel/components/functional/_triton/kimi_delta_attention/KDA_README.md)
 - 融合 GDN 要求 chunk size 64、Q/K/V head dim 128、BF16 Q/K/V/beta 和 FP32 gate。融合 KDA 要求 chunk size 64、head dim 128、BF16 Q/K/V 和 `-5 <= lower_bound < 0`；Triton 路径还要求 BF16 gate/beta，AscendC 路径要求 Q/K/V head 数相同。融合短卷积要求非空输入和 dilation 1；AscendC 还要求 kernel width 2/3/4、通道数为 16 的倍数及匹配的 FP16/BF16 输入、权重和可选 bias。[GDN](../../hyper_parallel/components/ops/impl/gdn.py) · [KDA](../../hyper_parallel/components/ops/impl/kda.py) · [短卷积](../../hyper_parallel/components/ops/impl/causal_conv1d.py)
 - GDN、KDA 和短卷积的公共接口提供本地零状态计算。跨 rank 递归状态和卷积 halo 仍由原 CP wrapper 管理。[KDA 上下文并行](kda_context_parallel.zh.md) · [GDN 与 KDA 的 TND 路径](linear_attention_tnd_cp.md)
-- DeepSeek 稀疏算子的融合限制需按 variant 判断。`compressed_banks/cann` 要求 BF16、D512 和 window 128，TopK 需满足后端的形状约束；A2/A3 在带 compressed TopK 时要求压缩比 4，不支持压缩比 2。`absorbed_with_stats/cann` 优先使用 torch-npu 的 `npu_sparse_flash_attention_grad`，旧版本才依赖扩展的反向接口。两个 packed teacher KL 的 CANN 路径保留融合反向，并用分块 FP32 log-softmax 计算标量损失，避免概率截断；这部分重算有额外计算成本。[稀疏注意力](../../hyper_parallel/components/ops/impl/dsa/sparse_attention.py) · [KL 实现](../../hyper_parallel/components/ops/impl/dsa/indexer_kl.py)
+- DeepSeek 稀疏算子的融合限制需按 variant 判断。`compressed_banks/cann` 要求 BF16、D512 和 window 128，TopK 需满足后端的形状约束；A2/A3 在带 compressed TopK 时要求压缩比 4，不支持压缩比 2。`absorbed_with_stats/cann` 优先使用 torch-npu 的 `npu_sparse_flash_attention_grad`，旧版本才依赖扩展的反向接口。两个 packed teacher KL 的 CANN 路径保留融合反向，并用分块 FP32 log-softmax 计算标量损失，避免概率截断；这部分重算有额外计算成本。只请求学生梯度时，DSA 内部 CANN 调用跳过额外的标量计算。[稀疏注意力](../../hyper_parallel/components/ops/impl/dsa/sparse_attention.py) · [KL 实现](../../hyper_parallel/components/ops/impl/dsa/indexer_kl.py)
 - `moe_token_unpermute` 保留调用者传入的路由权重精度；native 按输入 dtype 的类型提升规则完成加权和累加，最终输出 dtype 与 expert states 一致，NPU 后端直接传入原始权重。需要权重舍入时，在调用前显式使用 `weights.to(states.dtype)`；算子内部不再预先舍入权重。
 
 ## 在高性能模块中接入

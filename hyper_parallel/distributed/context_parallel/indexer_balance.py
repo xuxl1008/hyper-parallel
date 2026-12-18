@@ -290,9 +290,21 @@ def indexer_task_plan(lengths: tuple[int, ...], size: int, ratio: int, mode: str
     return tuple(_merge_tasks(tasks) for tasks in assignments)
 
 
+def validate_worker_order(worker_order: tuple, size: int, ratio: int) -> None:
+    """Require a complete DSA-only permutation when worker placement is enabled.
+
+    Args:
+        worker_order: Logical worker IDs listed in physical rank order.
+        size: Number of ranks in the CP group.
+        ratio: Document compression ratio.
+    """
+    if worker_order and (ratio != 1 or sorted(worker_order) != list(range(size))):
+        raise ValueError("Worker order must be a complete uncompressed CP permutation")
+
+
 @lru_cache(maxsize=128)
 def indexer_route_tasks(lengths: tuple[int, ...], size: int, rank: int, ratio: int, mode: str,
-                        block_size: int | None, zigzag_min_length: int | None) -> tuple:
+                        block_size: int | None, zigzag_min_length: int | None, worker_order: tuple = ()) -> tuple:
     """Return routing tasks and whether paired fragments require a group exchange.
 
     The local worker's assignment is complete. Remote assignments may omit
@@ -307,7 +319,12 @@ def indexer_route_tasks(lengths: tuple[int, ...], size: int, rank: int, ratio: i
         mode: Validated allocation strategy.
         block_size: Greedy pool block size.
         zigzag_min_length: Hybrid long-document threshold.
+        worker_order: Optional complete task permutation shared by input and key routes.
     """
+    if worker_order:
+        validate_worker_order(worker_order, size, ratio)
+        tasks = indexer_task_plan(lengths, size, ratio, mode, block_size, zigzag_min_length)
+        return tuple(tasks[i] for i in worker_order), False
     if mode == "none":
         return ((),) * size, False
     if mode != "hybrid" or ratio not in (1, 2) or size == 1:
@@ -448,18 +465,21 @@ class IndexerRoute:
 
 
 @lru_cache(maxsize=128)
-def _zigzag_transport(lengths: tuple[int, ...], size: int, rank: int) -> IndexerRoute:
+def _zigzag_transport(lengths: tuple[int, ...], size: int, rank: int, worker_order: tuple = ()) -> IndexerRoute:
     """Share raw-Q transport across ratios; only K segments depend on compression."""
     boundaries = (0, *accumulate(lengths))
-    tasks = _zigzag_rank_tasks(lengths, size, rank)
+    tasks = _zigzag_rank_tasks(lengths, size, worker_order[rank] if worker_order else rank)
     sends = _zigzag_send_ranges(lengths, size, rank, boundaries)
+    if worker_order:
+        sends = tuple(sends[worker] for worker in worker_order)
     receives = _receive_ranges(tasks, boundaries, size, boundaries[-1] // size)
     return _route_from_ranges(tasks, lengths, rank, 1, sends, receives)
 
 
 @lru_cache(maxsize=128)
 def indexer_route(lengths: tuple[int, ...], size: int, rank: int, ratio: int, mode: str,
-                  block_size: int | None = None, zigzag_min_length: int | None = None) -> IndexerRoute:
+                  block_size: int | None = None, zigzag_min_length: int | None = None,
+                  worker_order: tuple = ()) -> IndexerRoute:
     """Keep self-owned tasks local and communicate the remaining rows in owner order.
 
     Args:
@@ -470,6 +490,7 @@ def indexer_route(lengths: tuple[int, ...], size: int, rank: int, ratio: int, mo
         mode: Zigzag, greedy or hybrid task allocation.
         block_size: Exact greedy block length before the final partial round.
         zigzag_min_length: Hybrid-only long-document threshold.
+        worker_order: Optional complete assignment permutation in CP rank order.
 
     Returns:
         Immutable input/result route with a local-task bypass.
@@ -477,13 +498,14 @@ def indexer_route(lengths: tuple[int, ...], size: int, rank: int, ratio: int, mo
     if not 0 <= rank < size:
         raise ValueError("Indexer balance rank must be inside its CP group")
     if mode == "zigzag":
+        validate_worker_order(worker_order, size, ratio)
         _validate_task_plan(lengths, size, ratio, mode, block_size)
         validate_indexer_hybrid_threshold(mode, zigzag_min_length)
-        transport = _zigzag_transport(lengths, size, rank)
+        transport = _zigzag_transport(lengths, size, rank, worker_order)
         if ratio == 1:
             return transport
         return replace(transport, segments=_segments(_zigzag_rank_tasks(lengths, size, rank), lengths, ratio))
-    assignments, _ = indexer_route_tasks(lengths, size, rank, ratio, mode, block_size, zigzag_min_length)
+    assignments, _ = indexer_route_tasks(lengths, size, rank, ratio, mode, block_size, zigzag_min_length, worker_order)
     return _route_from_tasks(assignments, lengths, rank, ratio)
 
 

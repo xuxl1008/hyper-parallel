@@ -157,7 +157,7 @@ class PackedDsaKlFn(Protocol):
         query: torch.Tensor, key: torch.Tensor, topk_indices: torch.Tensor,
         softmax_max: torch.Tensor, softmax_sum: torch.Tensor, query_rope: torch.Tensor, key_rope: torch.Tensor,
         query_ends: torch.Tensor | tuple[int, ...], key_ends: torch.Tensor | tuple[int, ...],
-        scale: float, loss_coeff: float,
+        scale: float, loss_coeff: float, *, gradient_only: bool = False,
     ) -> torch.Tensor:
         """Return a token-mean KL loss with gradients on the three student inputs only.
 
@@ -176,6 +176,7 @@ class PackedDsaKlFn(Protocol):
             key_ends: Cumulative packed key document ends.
             scale: Teacher query-key score multiplier.
             loss_coeff: Multiplier for the token-mean loss.
+            gradient_only: Internal VJP request. The scalar is discarded by the caller.
 
         Returns:
             Scalar FP32 KL loss with gradients on x, index_key and merge_weight only.
@@ -291,6 +292,49 @@ def dsa_indexer_kl_packed(
         scale,
         loss_coeff,
     )
+
+
+def dsa_indexer_kl_packed_grad(
+    x: torch.Tensor, index_key: torch.Tensor, merge_weight: torch.Tensor,
+    query: torch.Tensor, key: torch.Tensor, topk_indices: torch.Tensor,
+    softmax_max: torch.Tensor, softmax_sum: torch.Tensor, query_rope: torch.Tensor, key_rope: torch.Tensor,
+    query_ends: torch.Tensor | tuple[int, ...], key_ends: torch.Tensor | tuple[int, ...],
+    scale: float, loss_coeff: float, seed: torch.Tensor,
+) -> tuple[torch.Tensor, ...]:
+    """Compute only the first-order student gradients of packed DSA KL.
+
+    Args:
+        x: Student query in TND layout.
+        index_key: Student key in TND layout.
+        merge_weight: Per-query student head weights.
+        query: Detached teacher query.
+        key: Detached teacher key.
+        topk_indices: Document-local selected keys.
+        softmax_max: Teacher maxima.
+        softmax_sum: Teacher exponential sums.
+        query_rope: Teacher query rotary component.
+        key_rope: Teacher key rotary component.
+        query_ends: Cumulative query lengths.
+        key_ends: Cumulative key lengths.
+        scale: Main attention scaling factor.
+        loss_coeff: Token-mean KL multiplier.
+        seed: Upstream scalar gradient including auxiliary loss scaling.
+
+    Returns:
+        Gradients of x, index_key and merge_weight in input order.
+
+    Notes:
+        Uses the same selected backend and reduction as dsa_indexer_kl_packed.
+        The backend's internal scalar is never returned or logged.
+    """
+    operation = _select_for_call(DSA_PACKED_KL, device=x.device)
+    students = tuple(t.detach().requires_grad_() for t in (x, index_key, merge_weight))
+    with torch.enable_grad():
+        loss = operation(
+            *students, query.detach(), key.detach(), topk_indices, softmax_max.detach(), softmax_sum.detach(),
+            query_rope.detach(), key_rope.detach(), query_ends, key_ends, scale, loss_coeff, gradient_only=True,
+        )
+    return torch.autograd.grad(loss, students, grad_outputs=seed)
 
 
 def dsa_indexer_kl_dense(
@@ -435,10 +479,10 @@ def _native_packed_kl(
     query: torch.Tensor, key: torch.Tensor, topk_indices: torch.Tensor,
     softmax_max: torch.Tensor, softmax_sum: torch.Tensor, query_rope: torch.Tensor, key_rope: torch.Tensor,
     query_ends: torch.Tensor | tuple[int, ...], key_ends: torch.Tensor | tuple[int, ...],
-    scale: float, loss_coeff: float,
+    scale: float, loss_coeff: float, *, gradient_only: bool = False,
 ) -> torch.Tensor:
     """Compute sparse-teacher KL over selected document-local keys."""
-    del softmax_max, softmax_sum
+    del softmax_max, softmax_sum, gradient_only
     # Accumulate gradients of a shared student key across query chunks
     # and repeated selections before rounding back to the source dtype.
     index_key = index_key.float()
@@ -470,9 +514,11 @@ def _load_cann_packed_kl() -> PackedDsaKlFn:
     return _cann_packed_kl
 
 
-def _cann_packed_kl(*args: Any, **kwargs: Any) -> torch.Tensor:
+def _cann_packed_kl(*args: Any, gradient_only: bool = False, **kwargs: Any) -> torch.Tensor:
     """Return stable sparse KL with CANN's precomputed student gradients."""
     fused_loss = fused_packed_kl(*args, **kwargs)
+    if gradient_only:
+        return fused_loss
     with torch.no_grad():
         loss = _native_packed_kl(*args, **kwargs)
     return _stable_fused_loss(fused_loss, loss)

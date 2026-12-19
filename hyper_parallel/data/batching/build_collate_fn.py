@@ -32,6 +32,7 @@ from hyper_parallel.data.constants import (
     OMNI_CP_TOKEN_FIELDS,
 )
 from hyper_parallel.data.dataset_logging import get_dataset_logger
+from hyper_parallel.data.batching.kda_packing import rotate_kda_documents
 from hyper_parallel.data.batching.packing import SamplePacker
 
 logger = get_dataset_logger(__name__)
@@ -202,9 +203,15 @@ class TextPackingCollator:
 
     # Native sampler balancing assigns one row per selected sample.
     independent_rows: bool = False
+    kda_document_reorder: str = "none"
+    cp_size: int = 1
 
     def __post_init__(self) -> None:
         """Validate fixed padding before any samples are read."""
+        if self.kda_document_reorder not in ("none", "remove_transition", "balance"):
+            raise ValueError("kda_document_reorder must be none, remove_transition or balance")
+        if not isinstance(self.cp_size, int) or isinstance(self.cp_size, bool) or self.cp_size <= 0:
+            raise ValueError("cp_size must be a positive integer")
         _validate_padding_config(self.alignment_size, self.pad_to_length)
         _validate_padding_config(self.alignment_size, self.max_seq_len)
 
@@ -239,6 +246,9 @@ class TextPackingCollator:
         padded_batch = _collate_packed_samples(
             model_samples, self.alignment_size, self.pad_to_length, self.max_seq_len,
         )
+        if self.kda_document_reorder != "none" and len(model_samples) == 1:
+            rotate_kda_documents(padded_batch, len(model_samples[0]["input_ids"]),
+                                 self.cp_size, self.kda_document_reorder)
         return padded_batch
 
 
@@ -440,6 +450,7 @@ def build_online_text_collate_fn(
         mesh_context: Any | None = None,
         pad_to_length: bool = True,
         max_seq_len: int | None = None,
+        kda_document_reorder: str = "none",
 ) -> TextPackingCollator:
     """Build Online text collation shared by fixed N and dynamic K batching.
 
@@ -449,6 +460,7 @@ def build_online_text_collate_fn(
 
     Args:
         mesh_context: Runtime TP/CP topology injected by the Trainer.
+        kda_document_reorder: Optional order before CP slicing (none, remove_transition or balance).
         pad_to_length: True pads every row to max_seq_len; False pads to the
             aligned maximum actual row length. Defaults to True.
         max_seq_len: Maximum packed row length supplied by the Trainer.
@@ -462,6 +474,8 @@ def build_online_text_collate_fn(
     """
     alignment_size = _get_token_alignment_size(mesh_context)
     collate_fn = TextPackingCollator(alignment_size=alignment_size, max_seq_len=max_seq_len,
+                                    cp_size=int(getattr(mesh_context, "cp_size", 1)),
+                                    kda_document_reorder=kda_document_reorder,
                                     pad_to_length=_get_pad_length(pad_to_length, max_seq_len))
 
     return collate_fn

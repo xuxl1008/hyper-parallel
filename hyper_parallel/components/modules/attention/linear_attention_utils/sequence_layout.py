@@ -242,6 +242,9 @@ class PackedSummaryExchangePlan:
     send_counts: tuple[int, ...]
     recv_counts: tuple[int, ...]
     active: bool
+    state_only: bool = False
+    has_tail_split: bool = False
+    has_head_split: bool = False
 
 
 @lru_cache(maxsize=32)
@@ -256,10 +259,27 @@ def _packed_summary_exchange_plan(documents: PackedDocumentInfo, length: int,
     last = (offsets[bisect_left(offsets, end)] - 1) // length
     sends = tuple(int(rank < peer <= last) for peer in range(size))
     receives = tuple(int(first <= peer < rank) for peer in range(size))
-    # A single global decision lets all ranks skip an empty collective together.
-    # Inspect rank cuts rather than walking a potentially much longer document list.
-    active = any(offsets[bisect_left(offsets, cut)] != cut for cut in range(length, length * size, length))
-    return PackedSummaryExchangePlan(sends, receives, active)
+    # Every peer must agree on participation and message width. Only a document
+    # crossing two consecutive cuts needs an intermediate shard's transition.
+    active, state_only = False, True
+    tail_split = head_split = True
+    for cut in range(length, length * size, length):
+        right = bisect_left(offsets, cut)
+        doc_end = offsets[right]
+        if doc_end == cut:
+            continue
+        active = True
+        if doc_end > cut + length:
+            state_only = False
+            break
+        # A whole-shard producer would make the collective wait for its
+        # complete h/dhu. Require independent work on every live producer
+        # in that direction. All ranks derive the same two decisions.
+        tail_split &= offsets[right - 1] > cut - length
+        head_split &= doc_end < cut + length
+    eligible = active and state_only
+    return PackedSummaryExchangePlan(sends, receives, active, state_only,
+                                     eligible and tail_split, eligible and head_split)
 
 
 def plan_packed_summary_exchange(info: PackedSequenceInfo, rank: int, size: int) -> PackedSummaryExchangePlan:

@@ -34,6 +34,7 @@ from hyper_parallel.components.modules.attention.linear_attention_utils.sequence
     packed_eager,
 )
 from hyper_parallel.components.modules.attention.kimi_delta_attention import KimiDeltaAttention
+from hyper_parallel.components.modules.attention.kimi_delta_attention import cp_kimi_delta_attention as kda_cp
 from hyper_parallel.components.ops._linear_attention.gated_delta_net import chunk_gated_delta_rule
 from hyper_parallel.data.batching.runtime_input import RuntimeInputContext
 from hyper_parallel.models.qwen3_5.adapter.data.runtime import Qwen35PackedRuntime
@@ -98,6 +99,41 @@ class TestLinearAttentionPacked(unittest.TestCase):
         self.assertIs(root.interval(5, 10), first)
         self.assertIsNot(first.materialize(torch.device("cpu"), 64),
                          expanded.materialize(torch.device("cpu"), 64))
+
+    def test_kda_collective_endpoints(self) -> None:
+        """Feature: Exclusive KDA state exchange.
+
+        Description: Compare two ranks, a local reset and a document crossing a second cut by one token.
+        Expectation: All peers agree on message width. Only interior fragments require a transition.
+        """
+        for offsets, size, interior in (
+                (None, 2, []), (None, 3, [1]), ((0, 4, 8, 12), 3, []),
+                ((0, 6, 12), 3, []), ((0, 8, 12), 3, []), ((0, 9, 12), 3, [1])):
+            for rank in range(size):
+                executor = SimpleNamespace(rank=rank, size=size)
+                info = None if offsets is None else PackedSequenceInfo(offsets, 4 * rank, 4 * (rank + 1))
+                step = kda_cp._TritonKDACollective(executor, info, (1, 2, 128, 128), torch.device("cpu"))
+                if info is not None:
+                    self.assertEqual(step.plan.active, offsets != (0, 4, 8, 12))
+                self.assertEqual(step.state_only, not interior)
+                self.assertEqual(step.needs_transition_summary, rank in interior)
+                cuts = offsets or (0, size * 4)
+                self.assertEqual(step.needs_state_summary, 4 * (rank + 1) not in cuts)
+                self.assertEqual(step.needs_gradient_summary, 4 * rank not in cuts)
+
+        # A whole group agrees on the split decision, including idle ranks.
+        for offsets, expected in (
+                ((0, 8, 16), (False, False)), ((0, 2, 8, 12, 16), (True, False)),
+                ((0, 6, 8, 12, 16), (False, True)), ((0, 2, 6, 10, 14, 16), (True, True)),
+                ((0, 2, 8, 16), (False, False)), ((0, 2, 6, 16), (False, False))):
+            for rank in range(4):
+                info = PackedSequenceInfo(offsets, rank * 4, (rank + 1) * 4)
+                plan = kda_cp.plan_packed_summary_exchange(info, rank, 4)
+                self.assertEqual((plan.has_tail_split, plan.has_head_split), expected)
+
+        layer = SimpleNamespace(cp_rank=0, cp_size=4, split_packed_endpoints="both")
+        with self.assertRaisesRegex(ValueError, "packed_sequence_info"):
+            kda_cp.CPKimiDeltaAttentionModule.prepare_input(layer, torch.empty(1, 4, 8), {})
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0",
               card_mark="onecard", essential_mark="essential")

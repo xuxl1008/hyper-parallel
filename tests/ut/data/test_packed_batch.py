@@ -20,6 +20,7 @@ from unittest.mock import patch
 
 import torch
 
+from hyper_parallel.data.batching.build_collate_fn import build_online_text_collate_fn
 from hyper_parallel.data.batching.get_batch import OmniParallelBatch, TextParallelBatch
 from hyper_parallel.data.parallel.dataloader_parallel import DataLoaderParallelContext
 from hyper_parallel.distributed.encoder_parallel.batch_input import EncoderParallelInputAdapter
@@ -30,6 +31,26 @@ from hyper_parallel.models.deepseek_v41.adapter.distributed.encoder_parallel imp
 
 class TestPackedBatchFlattening(unittest.TestCase):
     """Logical rows keep their tokens, positions and supervision through CP/TP."""
+
+    def test_kda_document_order_and_padding(self) -> None:
+        """Keep shifted labels with their documents and never move padding."""
+        mesh = SimpleNamespace(cp_size=4, tp_size=1)
+        ids = torch.arange(32)
+        sample = {"input_ids": ids, "labels": ids + 1, "cu_seq_lens": torch.tensor([0, 6, 18, 25, 32])}
+        default = build_online_text_collate_fn(mesh, max_seq_len=32)
+        rotate = build_online_text_collate_fn(mesh, max_seq_len=32, kda_document_reorder="remove_transition")
+        result = rotate([sample])
+        offsets = result["cu_seq_lens"].tolist()
+        self.assertTrue(all((b - 1) // 8 - a // 8 <= 1 for a, b in zip(offsets, offsets[1:])))
+        self.assertEqual(offsets[-1], 32)
+        start = int(result["input_ids"][0, 0])
+        self.assertIn(start, (6, 18, 25))
+        for field in ("input_ids", "labels"):
+            self.assertTrue(torch.equal(result[field][0], sample[field].roll(-start)))
+        self.assertEqual(default([sample])["cu_seq_lens"].tolist(), [0, 6, 18, 25, 32])
+        short = rotate([{"input_ids": ids[:9], "labels": ids[:9]}])
+        self.assertEqual(short["cu_seq_lens"].tolist(), [0, 9, 16, 24, 32])
+        self.assertTrue(short["labels"][0, 9:].eq(-100).all())
 
     @staticmethod
     def _runtime(context, *, reset=False, shifted=True):

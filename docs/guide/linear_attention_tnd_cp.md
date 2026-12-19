@@ -295,3 +295,87 @@ plan_overrides:
 由模块族基于全局文档边界处理因果关系与文档隔离。它不删除文档边界、不忽略用户传入的
 任意 mask；显式 mask 或 recurrent cache 与此训练路径并用会报错。普通非 packed 调用保持原样。
 `model.forward` 对应文本 CausalLM 的实际路径，其他模型嵌套应使用其真实 FQN。
+
+## KDA 实验选项
+
+以下选项用于 Triton KDA 训练，默认均不启用。适合先在等长连续切分、物理 batch 为 1 的纯 KDA 模型上逐项对照。
+全组需使用相同的有序文档列表和配置。重排在数据加载器完成，模型层只消费元数据。
+
+```yaml
+dataloader:
+  collate_fn:
+    _target_: hyper_parallel.data.batching.build_online_text_collate_fn
+    kda_document_reorder: remove_transition
+  get_batch:
+    _target_: hyper_parallel.data.batching.TextParallelBatch
+    source_type: packed_text
+    attention_mode: compressed
+    runtime_input_adapter:
+      _target_: hyper_parallel.models.kimi_k3.adapter.data.runtime.KimiK3PackedRuntime
+plan_overrides:
+  - match: "model.layers.*.self_attn"
+    replace:
+      kind: module
+      implementation:
+        _target_: hyper_parallel.components.modules.KimiDeltaAttention
+        state_backend: triton
+        state_cp_method: alltoallv_mixed
+        split_packed_endpoints: both
+        ulysses_degree: 1
+        reuse_cp_state_on_recompute: true
+```
+
+示例假设所有匹配层都是 KDA。数据配置须指定 `labels_are_shifted: true` 和
+`create_attention_mask_in_dataloader: true`，用压缩边界隔离文档。每个文档的标签应在文档内部独立生成。
+`packed_sequence_info` 须从 CausalLM 传到内部模型、decoder 和每个 KDA 层。部分外部 Kimi 源码在
+`forward(**kwargs)` 中只向 loss 转发这些字段。使用这种源码时，将下面的增量放在调用
+`self.model` 的位置，原有位置参数和关键字参数保持不变。
+
+```python
+packed = {name: kwargs.pop(name) for name in ("packed_sequence_info", "cu_seq_lens_q", "cu_seq_lens_k")
+          if name in kwargs}
+outputs = self.model(**model_inputs, **packed)
+```
+
+`model_inputs` 表示该模型原来显式传给内部模型的参数。只转发文档字段，已对齐的 `shift_labels` 仍交给 loss。
+启用首尾调度后，若文档边界在到达 KDA 前丢失，层入口会报错。仅设置 collator 时仍需独立检查模型是否正确隔离文档。
+
+### 整篇旋转
+
+- `none` 保留原有顺序和 padding 行为。
+- `remove_transition` 只接受能把整个窗口从需要 M 变为无需 M 的排列。
+- `balance` 还可缩短最大文档跨度，在无需 M 时进一步缩短最长首段与最长尾段之和。
+
+从最长的八篇文档中选择起点，按原次序循环移动完整文档。评分相同时保留原排列。
+最忙 rank 的片段数、64-token 块数、全组摘要边数和内部转移数均不得超过原排列。
+例如每卡 8 个 token，长度 `[6,12,7,7]` 中的 12 会跨三卡。以 12 开头后，每篇至多跨两卡。
+长度和约束只提供启发式判断，长文档跨很多卡时通常没有可消除的转移。
+
+仅处理单行、只有 input_ids、labels 和 cu_seq_lens 的 CPU 文本批。额外字段或多行输入保留原样。
+有效 token 和预移位标签同步移动，尾部 padding 单独按物理 CP 切口隔离。重排评分使用 Ulysses 之前的
+CP 宽度，建议先用 U=1。多副本要保持相同的装箱和采样顺序。重排会改变位置相关的随机数及归约顺序，
+需要随机掩码可复现时按稳定文档 ID 和文档内位置生成。混合全注意力或 MoE 模型还需另测负载平衡。
+
+### 首尾调度与通信格式
+
+`split_packed_endpoints` 可以设为 `none`、`forward`、`backward` 或 `both`，适用于
+`allgather`、`alltoallv` 和 `alltoallv_mixed`。要求等头数、全组无需 M，并且当前方向每个有实际发送任务的 rank 都
+可以沿真实文档边界拆出独立片段。只要有一个发送方必须先跑完整分片，整组就在该方向使用原调度。每个方向只发起一次集合通信。
+
+前向先完成尾文档的局部递推，异步发送真实出口，用本地输出与其余片段的 Prepare 覆盖通信。
+反向先算首文档的 dH0，在通信期间准备其余文档的 h 和局部梯度。反向仍按原文档顺序消费每个块。
+重放时可直接复用原始入口。分段可能增加 kernel 启动、分片复制和分配器保留量，建议同时测量最慢 rank
+的完整前反向耗时以及 allocated、reserved 峰值。
+
+`alltoallv_mixed` 使用原有稀疏依赖。在需要 M 的窗口中，同一篇文档的首个发送方只发 S，内部发送方发 S/M。
+反向从文档结尾反向发送 G 或 G/M。接收方从单份状态开始扫描，内部转移在反向按转置应用。
+长文档仍有二次增长的总发送量。整组无需 M 时直接复用单状态路径。定长调用使用原有 AllGather 路径。
+
+### Direct RD
+
+将 `state_cp_method` 替换为 `direct_rd` 或 `direct_rd_mirror`，并移除 `split_packed_endpoints`。
+两者支持定长及 TND，沿相距 1、2、4 等 rank 的边直接拼出当前卡之前的区间，省去最后的相邻平移。
+首文档决定接收，尾文档决定发送，真实重置切断二者的递推依赖。
+`direct_rd` 保存反向需要的转移，按前向依赖逆序回传状态梯度。
+`direct_rd_mirror` 只保留需要的本地 M，重新按镜像方向合成 G/Mᵀ。它降低部分 rank 的缓存，同时增加反向消息量。
+两者都改变矩阵合成顺序，需分别核对训练更新，不能保证与 `recursive_doubling` 逐位一致。

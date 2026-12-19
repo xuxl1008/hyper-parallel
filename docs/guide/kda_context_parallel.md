@@ -60,9 +60,12 @@ means Ulysses + P2P. The family defaults `chunk_size` to 64; fused backends requ
 |------|--------|------------|
 | `state_backend` | unset | Select `triton` or `ascendc` for cross-rank recurrence. Local and pure Ulysses calls read top-level `ops.kda`. |
 | `state_cp_method` | `p2p` | State CP method: `p2p`, `allgather`, `alltoallv`, `grouped_allgather_p2p`, or `recursive_doubling`. |
+| `split_packed_endpoints` | `none` | Experimental Triton TND endpoint overlap. Select `forward`, `backward` or `both`. |
 | `p2p_head_chunks` | `1` | Ascend C state P2P only: relay H/dH in this many head packets. Prepare and S/M/G/N production retain the full local head count. Packet count must not exceed heads after TP/Ulysses; uneven head partitions are allowed. |
 | `ulysses_degree` | `1` | U, a positive integer dividing CP size; both query/key and value head counts must be divisible by U. |
 | `allgather_group_size` | `1` | g, the number of state ranks per within-group AllGather, which must divide R. Used only for `grouped_allgather_p2p`; pure `allgather` gathers the full R group automatically and leaves this at 1. |
+
+For Triton state CP, the experimental choices `alltoallv_mixed`, `direct_rd` and `direct_rd_mirror` are opt-in. See the [packed KDA experiments](linear_attention_tnd_cp.md#kda-实验选项) for packing policies, endpoint overlap, metadata requirements and the two backward algorithms.
 
 Common CP8 combinations:
 

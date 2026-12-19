@@ -31,7 +31,7 @@ from hyper_parallel.components.ops._linear_attention.kimi_delta_attention_ascend
 )
 from hyper_parallel.components.ops._linear_attention.kimi_delta_attention_triton import (
     get_fla_kda_staged_ops, validate_triton_kda_inputs, validate_kda_state_summary,
-    kda_state_gradient_summary_from_prepared, kda_state_summary_forward_from_prepared,
+    kda_state_gradient_summary_from_prepared, kda_state_summary_forward_from_prepared, scan_kda_affine_maps,
 )
 from hyper_parallel.components.ops import causal_conv1d
 from hyper_parallel.components.modules.attention.linear_attention_utils.cp_state_exchange import (
@@ -54,6 +54,8 @@ from hyper_parallel.core.dtensor.device_mesh import DeviceMesh
 from hyper_parallel.distributed.context_parallel.collectives import exchange_sequence_heads
 from hyper_parallel.distributed.module_binding import ParallelModuleSpec
 from .kimi_delta_attention import KimiDeltaAttentionModule
+from .cp_packed_endpoints import head_first, tail_first
+from .cp_direct_rd import DirectInvocation, KDAStateDirectRD
 from .cp_recursive_doubling import KDAStateRecursiveDoubling
 
 
@@ -65,7 +67,7 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
                  chunk_size: int = 64, input_layout: str = "BSH",
                  ulysses_degree: int | None = 1, state_cp_method: str = "p2p",
                  allgather_group_size: int = 1, p2p_head_chunks: int = 1,
-                 reuse_cp_state_on_recompute: bool = False) -> None:
+                 reuse_cp_state_on_recompute: bool = False, split_packed_endpoints: str = "none") -> None:
         """Record scheduling choices; do not construct groups or retain an active invocation."""
         del module_fqn, context
         # Preserve the established post-A2A convolution for the degree=None request.
@@ -76,6 +78,7 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
                          chunk_size=chunk_size, input_layout=input_layout)
         self.ulysses_degree = ulysses_degree
         self.state_cp_method = state_cp_method
+        self.split_packed_endpoints = split_packed_endpoints
         self.allgather_group_size = allgather_group_size
         self.p2p_head_chunks = p2p_head_chunks
         if reuse_cp_state_on_recompute and state_backend not in ("triton", "ascendc"):
@@ -96,7 +99,11 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
             hidden_states: Local dense or flat hidden activations.
             options: Explicit backend options or invocation document metadata.
         """
-        return prepare_linear_attention_input(hidden_states, options, self.cp_rank, self.cp_size)
+        result = prepare_linear_attention_input(hidden_states, options, self.cp_rank, self.cp_size)
+        if self.split_packed_endpoints != "none" and result[1] is None:
+            raise ValueError("split_packed_endpoints requires document boundaries. "
+                             "Forward packed_sequence_info from the LM head to every KDA layer.")
+        return result
 
     def parallel_module_spec(self) -> ParallelModuleSpec:
         """Declare the stage containing both token exchange and nested state exchange."""
@@ -133,7 +140,9 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
             self.state_mesh = hybrid["kda_state"]
         self.state_cp = build_kda_state_cp(self.state_mesh, self.state_cp_method, self.allgather_group_size)
         # Bind is collective; a reset-pruned first forward need not be.
-        if self.state_cp_method == "recursive_doubling" and self.state_cp is not None:
+        if isinstance(self.state_cp, KDAStateAllGather):
+            self.state_cp.split_endpoints = getattr(self, "split_packed_endpoints", "none")
+        if isinstance(self.state_cp, KDAStateRecursiveDoubling):
             self.state_cp.initialize_group()
 
     def _run_state_backend(self, operands: tuple, info: PackedSequenceInfo | None,
@@ -261,13 +270,14 @@ def build_kda_state_cp(mesh: DeviceMesh, protocol: str, allgather_group_size: in
 
     Args:
         mesh: One-dimensional mesh ordered along the state sequence.
-        protocol: p2p, allgather, alltoallv, grouped_allgather_p2p, or recursive_doubling.
+        protocol: State CP method selected by the KDA family.
         allgather_group_size: Consecutive ranks per local gather, only for the grouped protocol.
 
     Returns:
         State executor with an invocation-owned cache, or None for the P2P/local path.
     """
-    if protocol not in ("p2p", "allgather", "alltoallv", "grouped_allgather_p2p", "recursive_doubling"):
+    if protocol not in ("p2p", "allgather", "alltoallv", "grouped_allgather_p2p", "recursive_doubling",
+                        "direct_rd", "direct_rd_mirror", "alltoallv_mixed"):
         raise ValueError(f"Unknown KDA state_cp_method: {protocol!r}.")
     if not isinstance(allgather_group_size, int) or isinstance(allgather_group_size, bool) or allgather_group_size < 1:
         raise ValueError("KDA allgather_group_size must be a positive integer.")
@@ -279,10 +289,17 @@ def build_kda_state_cp(mesh: DeviceMesh, protocol: str, allgather_group_size: in
     rank, size = mesh.get_local_rank(), mesh.size()
     if protocol == "recursive_doubling":
         return KDAStateRecursiveDoubling(mesh.get_group(), rank, ranks) if size > 1 else None
-    if protocol in ("allgather", "alltoallv"):
+    if protocol in ("direct_rd", "direct_rd_mirror"):
+        if size == 1:
+            return None
+        return KDAStateDirectRD(mesh.get_group(), rank, ranks, mirror=protocol == "direct_rd_mirror")
+    if protocol in ("allgather", "alltoallv", "alltoallv_mixed"):
         _validate_mesh_order(mesh)
-        executor = KDAStateAllToAllV if protocol == "alltoallv" else KDAStateAllGather
-        return executor(mesh.get_group(), rank, size)
+        if protocol == "allgather":
+            return KDAStateAllGather(mesh.get_group(), rank, size)
+        executor = KDAStateAllToAllV(mesh.get_group(), rank, size)
+        executor.mixed_width = protocol == "alltoallv_mixed"
+        return executor
     if size % allgather_group_size:
         raise ValueError("KDA allgather_group_size must divide the state CP size.")
     if allgather_group_size == 1:
@@ -429,6 +446,107 @@ class _SparseAllGatherInvocation:
         return merge_affine_summaries(maps[..., :128], maps[..., 128:], rank, False)
 
 
+class _TritonKDACollective:
+    """Use only the immediate neighbor state when no document crosses two cuts."""
+
+    allows_absent_summaries = True
+
+    def __init__(self, executor: KDAStateAllGather, info: PackedSequenceInfo | None,
+                 state_shape: tuple, device: torch.device) -> None:
+        self.executor = executor
+        self.shape, self.device = state_shape, device
+        rank, size = executor.rank, executor.size
+        self.plan = None if info is None else plan_packed_summary_exchange(info, rank, size)
+        self.sparse = info is not None and isinstance(executor, KDAStateAllToAllV)
+        self.needs_state_summary = rank < size - 1 if info is None else info.continues_next
+        self.needs_gradient_summary = rank > 0 if info is None else info.continues_previous
+        self.needs_transition_summary = self.needs_state_summary and (
+            rank > 0 if info is None else info.transfer_active)
+        self.state_only = size <= 2 if self.plan is None else self.plan.state_only
+
+    def split(self, direction: str, query: torch.Tensor, value: torch.Tensor) -> bool:
+        """Use one uniform collective per direction even on ranks without neighbors."""
+        if (self.plan is None or getattr(self.executor, "split_endpoints", "none") not in (direction, "both")
+                or query.shape != value.shape or query.shape[0] != 1):
+            return False
+        return self.plan.has_tail_split if direction == "forward" else self.plan.has_head_split
+
+    def _exchange_mixed(self, state, matrix, forward):
+        """AllToAllV in units of one H×K×V state, skipping endpoint matrices.
+
+        A receiver observes a single document in chronological order. Its
+        earliest forward sender (latest backward sender) has a zero entry.
+        Remaining senders are interior ranks and contribute a full map.
+        """
+        sends, receives = self.plan.send_counts, self.plan.recv_counts
+        if not forward:
+            sends, receives = receives, sends
+        h, k, v = self.shape[1:]
+        if state is None:
+            data = torch.empty((0, h, k, v), device=self.device, dtype=torch.float32)
+        else:
+            data = state if matrix is None else torch.cat((state, matrix), dim=-1)
+        if sum(sends) > 1:
+            data = data.unsqueeze(0).expand(sum(sends), *data.shape).contiguous()
+        send_sizes = [n * (1 if matrix is None else 2) for n in sends]
+        receive_sizes = [2 * n for n in receives]
+        count = sum(receives)
+        if count:
+            edge = receives.index(1) if forward else len(receives) - 1 - receives[::-1].index(1)
+            receive_sizes[edge] = 1
+        incoming = data.new_empty((sum(receive_sizes), h, k, v))
+        dist.all_to_all_single(incoming, data.view(-1, h, k, v), output_split_sizes=receive_sizes,
+                               input_split_sizes=send_sizes, group=self.executor.group)
+        if count <= 1:
+            return incoming if count else None
+        entry = incoming[:1] if forward else incoming[-1:]
+        maps = (incoming[1:] if forward else incoming[:-1]).view(count - 1, 1, h, k, 2 * v)
+        indices = range(count - 1) if forward else range(count - 2, -1, -1)
+        return scan_kda_affine_maps(maps, entry, indices, forward)[0]
+
+    def _exchange(self, state, matrix, forward):
+        if self.plan is not None and not self.plan.active:
+            return None
+        receive = self.needs_gradient_summary if forward else self.needs_state_summary
+        if not self.state_only:
+            if self.sparse and getattr(self.executor, "mixed_width", False):
+                return self._exchange_mixed(state, matrix, forward)
+            # Keep the existing layout and merge order for longer chains.
+            if state is None:
+                state = torch.zeros(self.shape, device=self.device, dtype=torch.float32)
+            if matrix is None:
+                matrix = torch.zeros_like(state)
+            invocation = self.executor
+            if self.sparse:
+                invocation = _SparseAllGatherInvocation(self.executor.group, self.plan, self.shape)
+            value = invocation.forward(state, matrix)[0] if forward else invocation.backward(state, (matrix,))
+            return value if receive else None
+        if self.sparse:
+            sends, receives = self.plan.send_counts, self.plan.recv_counts
+            if not forward:
+                sends, receives = receives, sends
+            send = state if state is not None else torch.empty(
+                (0, *self.shape[1:]), device=self.device, dtype=torch.float32)
+            result = send.new_empty((sum(receives), *self.shape[1:]))
+            dist.all_to_all_single(result, send, output_split_sizes=list(receives),
+                                   input_split_sizes=list(sends), group=self.executor.group)
+            return result if receive else None
+        if state is None:
+            state = torch.zeros(self.shape, device=self.device, dtype=torch.float32)
+        states = self.executor.gather_packed(state)
+        # Own a single state across backward, never a view of the whole gather.
+        peer = self.executor.rank + (-1 if forward else 1)
+        return states[peer].clone() if receive else None
+
+    def forward(self, state: torch.Tensor | None, matrix: torch.Tensor | None) -> tuple[torch.Tensor | None, tuple]:
+        """Keep only a transition that will act on a real downstream gradient."""
+        return self._exchange(state, matrix, True), (() if matrix is None else (matrix,))
+
+    def backward(self, gradient: torch.Tensor | None, cache: tuple) -> torch.Tensor | None:
+        """Use the transposed edge list with the local forward transition."""
+        return self._exchange(gradient, cache[0] if cache else None, False)
+
+
 class KDAStateAllGatherP2P:
     """Use group-local gathers and an owner chain, retaining only each local M."""
 
@@ -467,9 +585,6 @@ class KDAStateAllGatherP2P:
         """
         validate_kda_state_summary(state, matrix)
         # The native driver borrows groups without loading these Triton scans.
-        from hyper_parallel.components.ops._linear_attention.kimi_delta_attention_triton import (  # pylint: disable=import-outside-toplevel
-            scan_kda_affine_maps,
-        )
         incoming, recv_handle = self._receive(state, True)
         maps = _gather_maps(state, matrix, self.intra, self.width)
         send_handle, send_state = None, None
@@ -501,10 +616,6 @@ class KDAStateAllGatherP2P:
         """
         matrix, = cache
         validate_kda_state_summary(gradient, matrix)
-        # Keep the optional Triton implementation local to the selected path.
-        from hyper_parallel.components.ops._linear_attention.kimi_delta_attention_triton import (  # pylint: disable=import-outside-toplevel
-            scan_kda_affine_maps,
-        )
         incoming, recv_handle = self._receive(gradient, False)
         maps = _gather_maps(gradient, matrix, self.intra, self.width)
         send_handle, send_state = None, None
@@ -569,7 +680,8 @@ def _prepare_packed_kda_summary(kg, w, u, gate, sequence_info, state_cp, send_ne
         return None, None
     else:
         state = kg.new_zeros(state_shape, dtype=torch.float32)
-    if state_cp is not None and transition is None:
+    if (state_cp is not None and transition is None
+            and not isinstance(state_cp, (_TritonKDACollective, DirectInvocation))):
         # Shape placeholders preserve existing collective validation; no M kernel runs.
         transition = kg.new_zeros((*state_shape[:-1], kg.shape[-1]), dtype=torch.float32)
     return state, transition
@@ -593,6 +705,10 @@ def _exchange_forward(kg, w, u, gate, sequence_info, state_cp, send_next, chunk_
         state_ext, transition = _prepare_packed_kda_summary(
             kg, w, u, gate, sequence_info, state_cp, send_next, chunk_size,
         )
+    elif isinstance(state_cp, (_TritonKDACollective, DirectInvocation)):
+        if state_cp.needs_state_summary:
+            state_ext, transition = kda_state_summary_forward_from_prepared(
+                kg, w, u, gate, chunk_size=chunk_size, output_transition=state_cp.needs_transition_summary)
     else:
         if state_cp is None and cp_rank == 0 and cp_size > 1:
             # Zero entry uses S directly, and rank 0 has no reverse-state recipient.
@@ -629,7 +745,7 @@ def _exchange_backward(ctx, query_gated, key_gated, w, gate, grad_output, grad_v
     """Produce G and reverse the state exchange without changing local backward arithmetic."""
     sequence_info = ctx.sequence_info
     grad_state_ext = None
-    if ctx.state_cp is not None or ctx.receive_previous:
+    if ctx.receive_previous or (ctx.state_cp is not None and getattr(ctx.state_cp, "needs_gradient_summary", True)):
         if sequence_info is not None and not sequence_info.continues_previous:
             if not getattr(ctx.state_cp, "allows_absent_summaries", False):
                 grad_state_ext = query_gated.new_zeros(state_shape, dtype=torch.float32)
@@ -727,7 +843,11 @@ class _KDAStateCPFunction(torch.autograd.Function):
         """
         ops = get_fla_kda_staged_ops()
         bind_sequence = getattr(state_cp, "bind_sequence", None)
-        if sequence_info is not None and bind_sequence is not None:
+        if isinstance(state_cp, KDAStateAllGather):
+            state_cp = _TritonKDACollective(
+                state_cp, sequence_info, (query.shape[0], value.shape[2], query.shape[-1], value.shape[-1]),
+                query.device)
+        elif bind_sequence is not None and (sequence_info is not None or isinstance(state_cp, KDAStateDirectRD)):
             state_cp = bind_sequence(
                 sequence_info, state_shape=(query.shape[0], value.shape[2], query.shape[-1], value.shape[-1]))
         plan, varlen, recurrent_varlen = _sequence_metadata(sequence_info, query.device, chunk_size)
@@ -753,36 +873,41 @@ class _KDAStateCPFunction(torch.autograd.Function):
             (chunk_size, lower_bound, scale, safe_gate), receive_previous,
             reuse_cp_state_on_recompute, cache_key)
 
-        w, u, _, kg, attention_qk, attention_kk = ops.chunk_kda_fwd_intra(
-            q=query, k=key, v=value, gk=gate, beta=beta, scale=scale, chunk_size=chunk_size, safe_gate=safe_gate,
-            disable_recompute=True, **varlen,
-        )
-        # The gated query is unused here and is recomputed in backward.
-        del _
-        if cached_state is not None:
-            initial_state, state_cache = cached_state
+        if (cached_state is None and isinstance(state_cp, _TritonKDACollective)
+                and state_cp.split("forward", query, value)):
+            output, attention_qk, attention_kk, initial_state = tail_first(
+                state_cp, ops, query, key, value, gate, beta, scale, chunk_size, safe_gate, sequence_info)
+            state_cache = ()
             send_handle = send_state = None
         else:
-            initial_state, state_cache, send_handle, send_state = _exchange_forward(
-                kg, w, u, gate, sequence_info, state_cp, send_next, chunk_size,
-                cp_rank, cp_size, initial_state, recv_handle, next_rank, cp_group)
-            if entry_cache is not None:
-                # RD backward needs its exact pre-round transfers even when
-                # checkpoint replay skips the entire forward state exchange.
-                entry_cache.save(signature, (initial_state, state_cache))
-        kernel_initial_state = initial_state if sequence_info is None else sequence_info.first_state(initial_state)
-        # Carry the FP32 entry state through the output dot. Rounding every
-        # chunk state amplifies scan-order differences in the output VJP.
-        states, value_new, _ = ops.chunk_gated_delta_rule_fwd_h(
-            k=kg.float(), w=w.float(), u=u.float(), gk=gate, initial_state=kernel_initial_state,
-            output_final_state=False, chunk_size=chunk_size, **recurrent_varlen,
-        )
-        # Local h was their last forward consumer on this stream.
-        del w, u, kg, _
-        output = ops.chunk_gla_fwd_o_gk(
-            q=query.float(), v=value_new, g=gate, A=attention_qk.float(), h=states, scale=scale,
-            chunk_size=chunk_size, **varlen,
-        )
+            # Backward rebuilds the gated query with W/U. No forward stage consumes it.
+            w, u, _, kg, attention_qk, attention_kk = ops.chunk_kda_fwd_intra(
+                q=query, k=key, v=value, gk=gate, beta=beta, scale=scale, chunk_size=chunk_size, safe_gate=safe_gate,
+                disable_recompute=False, **varlen,
+            )
+            if cached_state is not None:
+                initial_state, state_cache = cached_state
+                send_handle = send_state = None
+            else:
+                initial_state, state_cache, send_handle, send_state = _exchange_forward(
+                    kg, w, u, gate, sequence_info, state_cp, send_next, chunk_size,
+                    cp_rank, cp_size, initial_state, recv_handle, next_rank, cp_group)
+            kernel_initial_state = initial_state if sequence_info is None else sequence_info.first_state(initial_state)
+            # Carry the FP32 entry state through the output dot. Rounding every
+            # chunk state amplifies scan-order differences in the output VJP.
+            states, value_new, _ = ops.chunk_gated_delta_rule_fwd_h(
+                k=kg.float(), w=w.float(), u=u.float(), gk=gate, initial_state=kernel_initial_state,
+                output_final_state=False, chunk_size=chunk_size, **recurrent_varlen,
+            )
+            # Local h was their last forward consumer on this stream.
+            del w, u, kg, _, kernel_initial_state
+            output = ops.chunk_gla_fwd_o_gk(
+                q=query.float(), v=value_new, g=gate, A=attention_qk.float(), h=states, scale=scale,
+                chunk_size=chunk_size, **varlen,
+            )
+        if cached_state is None and entry_cache is not None:
+            # RD replay requires the original pre-round transfers as well as H_in.
+            entry_cache.save(signature, (initial_state, state_cache))
         if send_handle is not None:
             send_handle.wait()
         del send_state
@@ -834,7 +959,6 @@ class _KDAStateCPFunction(torch.autograd.Function):
         if sequence_info is not None:
             recurrent_varlen["chunk_offsets"] = chunk_offsets
         initial_state = saved_initial_state if saved_initial_state.numel() else None
-        kernel_initial_state = initial_state if sequence_info is None else sequence_info.first_state(initial_state)
         grad_output = grad_output.contiguous()
 
         grad_final_state = None
@@ -857,27 +981,39 @@ class _KDAStateCPFunction(torch.autograd.Function):
         # Both the local recurrence and its boundary summary must accumulate
         # feedback without casting the incoming FP32 adjoint to BF16.
         key_gated, w = key_gated.float(), w.float()
-        states, value_new, _ = ops.chunk_gated_delta_rule_fwd_h(
-            k=key_gated, w=w, u=u.float(), gk=gate, initial_state=kernel_initial_state, output_final_state=False,
-            chunk_size=ctx.chunk_size, **recurrent_varlen,
-        )
-        states, value_new = states.to(query.dtype), value_new.to(query.dtype)
-        grad_attention_qk, grad_value_local = ops.chunk_kda_bwd_dav(
-            q=query, k=key, v=value_new, do=grad_output, A=attention_qk, scale=ctx.scale,
-            chunk_size=ctx.chunk_size, **varlen,
-        )
-        grad_final_state, send_handle, send_state_gradient = _exchange_backward(
-            ctx, query_gated, key_gated, w, gate, grad_output, grad_value_local,
-            (query.shape[0], value.shape[2], query.shape[-1], value.shape[-1]),
-            state_cache, grad_final_state, recv_handle)
-        kernel_grad_final = grad_final_state if sequence_info is None else sequence_info.last_state(grad_final_state)
-        grad_states, _, grad_value = ops.chunk_gated_delta_rule_bwd_dhu(
-            q=query_gated, k=key_gated, w=w, gk=gate, h0=kernel_initial_state, dht=kernel_grad_final, do=grad_output,
-            dv=grad_value_local, scale=ctx.scale, chunk_size=ctx.chunk_size, **recurrent_varlen,
-        )
-        # These recomputed tensors have no consumers after dhu. Dropping local
-        # references lets the allocator reuse their storage on this stream.
-        del query_gated, key_gated, w, u, grad_value_local, _
+        if (isinstance(ctx.state_cp, _TritonKDACollective)
+                and ctx.state_cp.split("backward", query, value)):
+            states, value_new, grad_attention_qk, grad_states, grad_value = head_first(
+                ctx, ops, query, key, query_gated, key_gated, w, u, gate, attention_qk, grad_output, initial_state)
+            send_handle = send_state_gradient = None
+            del query_gated, key_gated, w, u
+        else:
+            kernel_initial_state = initial_state if sequence_info is None else sequence_info.first_state(initial_state)
+            states, value_new, _ = ops.chunk_gated_delta_rule_fwd_h(
+                k=key_gated, w=w, u=u.float(), gk=gate, initial_state=kernel_initial_state, output_final_state=False,
+                chunk_size=ctx.chunk_size, **recurrent_varlen,
+            )
+            states, value_new = states.to(query.dtype), value_new.to(query.dtype)
+            del kernel_initial_state
+            grad_attention_qk, grad_value_local = ops.chunk_kda_bwd_dav(
+                q=query, k=key, v=value_new, do=grad_output, A=attention_qk, scale=ctx.scale,
+                chunk_size=ctx.chunk_size, **varlen,
+            )
+            grad_final_state, send_handle, send_state_gradient = _exchange_backward(
+                ctx, query_gated, key_gated, w, gate, grad_output, grad_value_local,
+                (query.shape[0], value.shape[2], query.shape[-1], value.shape[-1]),
+                state_cache, grad_final_state, recv_handle)
+            kernel_grad_final = (grad_final_state if sequence_info is None
+                                 else sequence_info.last_state(grad_final_state))
+            # The boundary VJP above already owns dH0. In FLA's local dhu,
+            # h0 only requests that extra output. Keep dHT for the token gradients.
+            grad_states, _, grad_value = ops.chunk_gated_delta_rule_bwd_dhu(
+                q=query_gated, k=key_gated, w=w, gk=gate, h0=None, dht=kernel_grad_final, do=grad_output,
+                dv=grad_value_local, scale=ctx.scale, chunk_size=ctx.chunk_size, **recurrent_varlen,
+            )
+            # These recomputed tensors have no consumers after dhu. Dropping local
+            # references lets the allocator reuse their storage on this stream.
+            del query_gated, key_gated, w, u, grad_value_local, _, kernel_grad_final, grad_final_state
         (
             grad_query, grad_key, grad_value, grad_beta, grad_gate, grad_attention_kk,
         ) = ops.chunk_kda_bwd_wy_dqkg_fused(

@@ -60,9 +60,12 @@ CP 总大小由训练的并行配置决定。`state_cp_method` 只选择状态 C
 |------|--------|------------|
 | `state_backend` | 未设置 | 跨 rank 递推需配置 `triton` 或 `ascendc`。本地和纯 Ulysses 通过顶层 `ops.kda` 选择。 |
 | `state_cp_method` | `p2p` | 状态 CP 方式，可选 `p2p`、`allgather`、`alltoallv`、`grouped_allgather_p2p`、`recursive_doubling`。 |
+| `split_packed_endpoints` | `none` | Triton TND 首尾分段实验，可选 `forward`、`backward` 或 `both`。 |
 | `p2p_head_chunks` | `1` | Ascend C 状态 P2P 按 head 对 H/dH 分包；不切分 Prepare、S/M/G/N，支持不等宽包，包数不超过 TP/U 后本地 heads。 |
 | `ulysses_degree` | `1` | U；正整数，必须整除 CP 大小，且 query/key head 数和 value head 数都必须能被 U 整除。 |
 | `allgather_group_size` | `1` | g；每个组内 AllGather 包含的状态 rank 数，必须整除 R。仅用于 `grouped_allgather_p2p`；纯 `allgather` 自动收集整个 R 组，此项保持1。 |
+
+Triton 状态 CP 另有 `alltoallv_mixed`、`direct_rd` 和 `direct_rd_mirror` 实验选项。文档重排、首尾调度、元数据要求及两种反向方案见 [KDA 实验选项](linear_attention_tnd_cp.md#kda-实验选项)。
 
 CP8 的常用组合：
 

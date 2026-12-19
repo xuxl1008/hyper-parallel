@@ -36,7 +36,15 @@ from .kimi_delta_attention import KimiDeltaAttentionModule
 def _validate_kda_state_protocol(options: Any, cp: int, degree: int, backend: str | None) -> None:
     """Keep state protocol qualifications separate from layout validation."""
     protocol = options.get("state_cp_method", "p2p")
-    if protocol not in ("p2p", "allgather", "alltoallv", "grouped_allgather_p2p", "recursive_doubling"):
+    experiments = ("direct_rd", "direct_rd_mirror", "alltoallv_mixed")
+    split = options.get("split_packed_endpoints", "none")
+    if split not in ("none", "forward", "backward", "both"):
+        raise ValueError("split_packed_endpoints must be none, forward, backward or both")
+    if split != "none" and protocol not in ("allgather", "alltoallv", "alltoallv_mixed"):
+        raise ValueError("split_packed_endpoints requires an AllGather or AllToAllV protocol")
+    if (split != "none" or protocol in experiments) and backend != "triton":
+        raise ValueError("Experimental KDA state protocols require state_backend='triton'")
+    if protocol not in ("p2p", "allgather", "alltoallv", "grouped_allgather_p2p", "recursive_doubling", *experiments):
         raise ValueError("Unknown KDA state_cp_method")
     group = options.get("allgather_group_size", 1)
     if (not isinstance(group, int) or isinstance(group, bool)) or group < 1 or (cp > 1 and (cp // degree) % group):
@@ -101,11 +109,11 @@ def _build_local(
     state_backend: str | None = None, chunk_size: int = 64,
     input_layout: str = "BSH", ulysses_degree: int | None = 1,
     state_cp_method: str = "p2p", allgather_group_size: int = 1,
-    p2p_head_chunks: int = 1, reuse_cp_state_on_recompute: bool = False,
+    p2p_head_chunks: int = 1, reuse_cp_state_on_recompute: bool = False, split_packed_endpoints: str = "none",
 ) -> nn.Module:
     """Keep CP selection in the family request, outside the standalone algorithm."""
     del module_fqn, context, ulysses_degree, state_cp_method, allgather_group_size
-    del p2p_head_chunks, reuse_cp_state_on_recompute, state_backend
+    del p2p_head_chunks, reuse_cp_state_on_recompute, state_backend, split_packed_endpoints
     return KimiDeltaAttentionModule(config=config, module=module, chunk_size=chunk_size, input_layout=input_layout)
 
 
@@ -116,7 +124,7 @@ def KimiDeltaAttention(  # pylint: disable=invalid-name
     context: Any = None, mesh: Any = None, state_backend: str | None = None,
     chunk_size: int = 64, input_layout: str = "BSH", ulysses_degree: int | None = 1,
     state_cp_method: str = "p2p", allgather_group_size: int = 1,
-    p2p_head_chunks: int = 1, reuse_cp_state_on_recompute: bool = False,
+    p2p_head_chunks: int = 1, reuse_cp_state_on_recompute: bool = False, split_packed_endpoints: str = "none",
     hidden_size: int | None = None, num_heads: int = 32, num_v_heads: int | None = None,
     head_k_dim: int = 128, head_v_dim: int = 128, conv_kernel_size: int = 4,
     gate_lower_bound: float = -5.0, use_full_rank_gate: bool = True, rms_norm_eps: float = 1e-6,
@@ -134,7 +142,8 @@ def KimiDeltaAttention(  # pylint: disable=invalid-name
         chunk_size: Local chunk length; fused implementations require 64.
         input_layout: BSH or TH, determining the external token shard axis.
         ulysses_degree: Head-exchange degree; None selects pure Ulysses scheduling.
-        state_cp_method: Ordered state exchange: p2p, allgather, alltoallv, grouped_allgather_p2p or recursive_doubling.
+        state_cp_method: State transport, including experimental alltoallv_mixed, direct_rd and direct_rd_mirror.
+        split_packed_endpoints: Experimental packed collective overlap (none, forward, backward or both).
         allgather_group_size: Contiguous state-group width for grouped_allgather_p2p.
         p2p_head_chunks: Head packets for Ascend C state P2P; does not split local kernel production.
         reuse_cp_state_on_recompute: Retain the CP entry and required backward transfers
@@ -161,6 +170,7 @@ def KimiDeltaAttention(  # pylint: disable=invalid-name
                         context=context, mesh=mesh, state_backend=state_backend,
                         chunk_size=chunk_size, input_layout=input_layout, ulysses_degree=ulysses_degree,
                         state_cp_method=state_cp_method, allgather_group_size=allgather_group_size,
+                        split_packed_endpoints=split_packed_endpoints,
                         p2p_head_chunks=p2p_head_chunks, reuse_cp_state_on_recompute=reuse_cp_state_on_recompute)
 
 

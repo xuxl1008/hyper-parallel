@@ -27,6 +27,7 @@ from hyper_parallel.components.modules.attention.linear_attention_utils.sequence
     PackedSequenceInfo,
 )
 from hyper_parallel.components.modules.attention.kimi_delta_attention import cp_recursive_doubling as rd
+from hyper_parallel.components.modules.attention.kimi_delta_attention.cp_direct_rd import KDAStateDirectRD
 
 
 
@@ -73,6 +74,52 @@ class TestCachedDoubling(unittest.TestCase):
             patcher = patch.object(rd, name, side_effect=reference)
             patcher.start()
             self.addCleanup(patcher.stop)
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
+    def test_direct_rd_both_backward_routes(self) -> None:
+        """Feature: Direct exclusive RD on two intersecting documents.
+
+        Description: Emulate only the wire, taking ranks in dependency order.
+        Expectation: Both backward routes match serial affine propagation and leave no pending sends.
+        """
+        shape = (1, 1, 2, 2)
+        offsets = (0, 19, 28)
+        messages = {}
+
+        def transport(rank):
+            def exchange(payload, dst, src, receive_shape):
+                if dst is not None:
+                    messages[rank, dst] = payload.clone()
+                if src is None:
+                    return None
+                result = messages.pop((src, rank))
+                self.assertEqual(result.shape, receive_shape)
+                return result
+            exchange.device = torch.device("cpu")
+            return exchange
+
+        for mirror in (False, True):
+            records = []
+            expected = None
+            for rank in range(7):
+                info = PackedSequenceInfo(offsets, rank * 4, (rank + 1) * 4)
+                cp = SimpleNamespace(exchange=transport(rank), mirror=mirror, rank=rank, size=7)
+                inv = KDAStateDirectRD.bind_sequence(cp, info, state_shape=shape)
+                state = torch.full(shape, rank + 1.) if info.continues_next else None
+                grad = torch.full(shape, rank + 2.) if info.continues_previous else None
+                matrix = None
+                if info.continues_next and info.transfer_active:
+                    matrix = torch.tensor([[1., rank], [-1., 2.]]).view(shape)
+                actual, cache = inv.forward(state, matrix)
+                torch.testing.assert_close(actual, expected)
+                expected = state if matrix is None else state + matrix @ expected
+                records.append((inv, grad, matrix, cache))
+            self.assertFalse(messages)
+            expected = None
+            for inv, grad, matrix, cache in reversed(records):
+                torch.testing.assert_close(inv.backward(grad, cache), expected)
+                expected = grad if matrix is None else grad + matrix.mT @ expected
+            self.assertFalse(messages)
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0",
               card_mark="onecard", essential_mark="essential")

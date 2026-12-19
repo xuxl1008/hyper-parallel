@@ -215,7 +215,7 @@ def causal_attention_teacher(
 
 def _stable_prediction_log(
         prediction: torch.Tensor, query: torch.Tensor, key: torch.Tensor, weights: torch.Tensor,
-        indices: torch.Tensor, chunk_size: int,
+        indices: torch.Tensor, chunk_size: int, plan: CSATNDPlan | None = None,
 ) -> torch.Tensor:
     """Recover valid underflowed probabilities without treating padding as underflow."""
     valid = indices >= 0
@@ -225,12 +225,21 @@ def _stable_prediction_log(
     # avoids silently clamping the scalar objective when probabilities vanish.
     if not bool(bad.any()):
         return log_prediction
+    starts = None
+    if plan is not None:
+        # The KL kernel takes document-local IDs into a compact bank. Original
+        # CP offsets can include gaps, so only the packed boundaries apply here.
+        cu_q, cu_k, _, _ = plan.lengths(query.device)
+        starts = torch.repeat_interleave(cu_k[:-1], (cu_q[1:] - cu_q[:-1]).long(), output_size=query.shape[1])
     for batch in range(query.shape[0]):
         rows = bad[batch].nonzero().flatten()
         for start in range(0, rows.numel(), chunk_size):
             chosen = rows[start:start+chunk_size]
             selected = indices[batch:batch+1].index_select(1, chosen).long()
-            keys = gather_selected_keys_fp32(key[batch:batch+1], selected.clamp_min(0))
+            positions = selected.clamp_min(0)
+            if starts is not None:
+                positions = positions + starts.index_select(0, chosen).view(1, -1, 1)
+            keys = gather_selected_keys_fp32(key[batch:batch+1], positions)
             queries = query[batch:batch+1].index_select(1, chosen).float()
             merge = weights[batch:batch+1].index_select(1, chosen).float()
             # SAC may cache the contraction output for backward replay.
@@ -376,18 +385,11 @@ class _SparseLightningIndexerKLLossTND(torch.autograd.Function):
             dq, dk, dw, prediction = kernel(
                 query, key.unsqueeze(1), weights.float(), indices, target.unsqueeze(1), metadata=metadata, **options,
             )
-            logs = []
-            q_start = k_start = 0
-            for q_length, k_length in zip(plan.q_lengths, plan.k_lengths):
-                q_slice = slice(q_start, q_start+q_length)
-                logs.append(_stable_prediction_log(
-                    prediction[q_slice, 0].unsqueeze(0), query[q_slice].unsqueeze(0),
-                    key[k_start:k_start+k_length].unsqueeze(0), weights[q_slice].unsqueeze(0),
-                    indices[q_slice, 0].unsqueeze(0), chunk_size,
-                )[0])
-                q_start += q_length
-                k_start += k_length
-            log_prediction = torch.cat(logs)
+            # Check the complete pack once. No offset expansion or key gather on the common path.
+            log_prediction = _stable_prediction_log(
+                prediction[:, 0].unsqueeze(0), query.unsqueeze(0), key.unsqueeze(0), weights.unsqueeze(0),
+                indices[:, 0].unsqueeze(0), chunk_size, plan,
+            )[0]
             loss = (target * (target.clamp_min(torch.finfo(torch.float32).tiny).log() - log_prediction)).sum()
         ctx.save_for_backward(dq, dk.squeeze(1), dw)
         return loss

@@ -288,8 +288,8 @@ class PackedAttentionRuntime(RuntimeInputAdapter):
     """
 
     def runtime_input_fields(self) -> tuple[str, ...]:
-        """Declare the two leading-zero FA length arguments."""
-        return ("cu_seq_lens_q", "cu_seq_lens_k")
+        """Declare global FA lengths and optional local runs of physically valid queries."""
+        return ("cu_seq_lens_q", "cu_seq_lens_k", "packed_valid_query_ranges")
 
     def build_runtime_inputs(self, *, batch: Mapping[str, Any], context: RuntimeInputContext) -> Mapping[str, Any]:
         """Read boundaries once per batch and preserve their global batch-major coordinates."""
@@ -314,7 +314,16 @@ class PackedAttentionRuntime(RuntimeInputAdapter):
         tokens = shape[0] * shape[1] * context.parallel_sizes["cp"]
         if boundaries[-1] != tokens:
             raise ValueError("Packed attention cu_seq_lens must cover the global batch token count")
-        return {"cu_seq_lens_q": boundaries, "cu_seq_lens_k": boundaries}
+        inputs = {"cu_seq_lens_q": boundaries, "cu_seq_lens_k": boundaries}
+        mask = batch.get("token_valid_mask")
+        if mask is not None:
+            if not isinstance(mask, torch.Tensor) or mask.dtype != torch.bool or tuple(mask.shape) != tuple(shape):
+                raise ValueError("token_valid_mask must be bool and match the local input_ids shape")
+            # Extract local batch-major runs once. All layers share the host tuple.
+            flat = torch.nn.functional.pad(mask.flatten().cpu(), (1, 1), value=False)
+            edges = (flat[1:] != flat[:-1]).nonzero().flatten().tolist()
+            inputs["packed_valid_query_ranges"] = tuple(zip(edges[::2], edges[1::2]))
+        return inputs
 
 
 class AttentionRuntime(RuntimeInputAdapter):

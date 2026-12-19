@@ -430,6 +430,24 @@ def _load_cann_dense_kl() -> DenseDsaKlFn:
     return _cann_dense_kl
 
 
+def _selected_kl_keys(
+    key: torch.Tensor, indices: torch.Tensor, *, causal_end: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Read a single KV head directly for a detached KL term. Only masked slots may use alternate rows."""
+    if torch.is_grad_enabled() or key.shape[1] != 1 or indices.shape[1] != 1:
+        return selected_packed_keys(key, indices, causal_end=causal_end)
+    rows = key.shape[0]
+    valid = (indices >= 0) & (indices < rows) & (indices <= causal_end[:, None, None])
+    if 0 < rows < indices.shape[-1]:
+        # Short documents can have thousands of -1 slots per query. Avoid directing all reads to row zero.
+        slots = torch.arange(indices.shape[-1], device=indices.device, dtype=indices.dtype)
+        positions = torch.where(valid, indices, slots % rows)
+    else:
+        positions = indices.clamp(0, max(0, rows - 1)).long()
+    selected = key.index_select(0, positions.reshape(-1))
+    return selected.view(*indices.shape, key.shape[-1]), valid
+
+
 def _native_packed_kl(
     x: torch.Tensor, index_key: torch.Tensor, merge_weight: torch.Tensor,
     query: torch.Tensor, key: torch.Tensor, topk_indices: torch.Tensor,
@@ -450,13 +468,13 @@ def _native_packed_kl(
                 indices = topk_indices[start:end]
                 causal = torch.arange(start, end, device=x.device) - qe + ke - ks
                 with torch.no_grad():
-                    selected, valid = selected_packed_keys(key[ks:ke], indices, causal_end=causal)
-                    rotary_keys, _ = selected_packed_keys(key_rope[ks:ke], indices, causal_end=causal)
+                    selected, valid = _selected_kl_keys(key[ks:ke], indices, causal_end=causal)
+                    rotary_keys, _ = _selected_kl_keys(key_rope[ks:ke], indices, causal_end=causal)
                     teacher = (selected_packed_scores(query[start:end], selected)
                                + selected_packed_scores(query_rope[start:end], rotary_keys)) * scale
                     teacher = teacher.masked_fill(~valid.unsqueeze(2), -1.0e9).softmax(-1)
                     target = teacher.mean(dim=2).masked_fill(~valid, 0.0)
-                selected, _ = selected_packed_keys(index_key[ks:ke], indices, causal_end=causal)
+                selected, _ = _selected_kl_keys(index_key[ks:ke], indices, causal_end=causal)
                 student = selected_packed_scores(x[start:end], selected).relu()
                 weights = merge_weight[start:end].unflatten(-1, (selected.shape[1], -1)).float()
                 student = (student * weights.unsqueeze(-1)).sum(dim=2).masked_fill(~valid, -1.0e9)

@@ -672,6 +672,59 @@ class TestPackedDSAInvocation(unittest.TestCase):
             pending.wait.assert_called_once()
             transfer.work.wait.assert_called_once()
 
+    def test_early_worker_input_order_and_replay(self) -> None:
+        """Keep projection order across replay and drain worker sends even before K exists."""
+        module = DeepseekSparseAttention(
+            config=_config(), context={"cp_size": 2}, kv_cp_size=2, indexer_load_balance="greedy",
+            cp_comm_overlap=True, early_worker_inputs=True, defer_q_absorption=True,
+        )
+        plan = SimpleNamespace(worker_route=object(), index_key=None)
+        meta = SimpleNamespace(batch_plan=SimpleNamespace(for_ratio=lambda _: plan))
+        hidden = torch.randn(1, 8, 16)
+        inputs = module.prepare_attention_inputs(hidden, None, meta, use_dense=False)
+        events = []
+        transfer = Mock()
+        worker = SimpleNamespace(transfers=(transfer,))
+        mark = module.indexer.wk.register_forward_pre_hook(lambda *_: events.append("project_k"))
+        self.addCleanup(mark.remove)
+        with patch.object(module, "_launch_worker_inputs", side_effect=lambda _: events.append("worker") or worker), \
+                patch.object(module, "_launch_index_bank", side_effect=lambda _: events.append("key") or Mock()):
+            original = module._launch_staged_inputs(inputs, True, False)[0]
+            self.assertEqual(events, ["worker", "project_k", "key"])
+            events.clear()
+            replay, exchange, _ = module._launch_staged_inputs(inputs, True, True)
+            self.assertIsNone(exchange)
+            self.assertEqual(events, ["project_k", "key"])
+            torch.testing.assert_close(replay.index_states, original.index_states, rtol=0, atol=0)
+            torch.testing.assert_close(replay.attention_states, original.attention_states, rtol=0, atol=0)
+            with patch.object(module, "_project_index_key", side_effect=RuntimeError("stopped before K")):
+                with self.assertRaisesRegex(RuntimeError, "stopped before K"):
+                    module._launch_staged_inputs(inputs, True, False)
+        transfer.work.wait.assert_called_once_with()
+
+    def test_compact_topk_uses_global_document_bound(self) -> None:
+        """A long document on another rank forces every peer back to the original width."""
+        module = DeepseekSparseAttention(
+            config=_config(), context={"cp_size": 2}, kv_cp_size=2, indexer_load_balance="greedy",
+            cp_comm_overlap=True, compact_topk=True,
+        )
+        query, key, weights = torch.randn(1, 2, 2, 4), torch.randn(1, 2, 1, 4), torch.ones(1, 2, 2)
+        plan = SimpleNamespace(index_key=None, worker_route=object(), main_route=None)
+        for lengths, expected in (((1, 65535), True), ((2, 65536), False)):
+            with self.subTest(lengths=lengths):
+                batch = SimpleNamespace(lengths=lengths, for_ratio=lambda _: plan)
+                inputs = SparseAttentionInputs(
+                    (query, key, weights), (query, key, query, key), SimpleNamespace(batch_plan=batch), False,
+                )
+                with patch.object(module, "_launch_worker_inputs", return_value=Mock()), \
+                        patch.object(module, "_launch_index_bank", return_value=Mock()), \
+                        patch.object(module, "_launch_main_banks", return_value=Mock(wait=lambda: (key, key))), \
+                        patch.object(module, "_consume_index_bank", return_value=(key, key)), \
+                        patch.object(module, "_prepare_worker_queries", return_value=(query, weights)), \
+                        patch.object(module, "_select_worker_queries", return_value=Mock()) as select:
+                    module.exchange_attention(inputs)
+                self.assertIs(select.call_args.args[-1], expected)
+
     def test_absorption_reverse_matches_bmm(self) -> None:
         """Keep sliced key-up weight and query gradients exact on strided inputs."""
         module = DeepseekSparseAttention(config=_config())
@@ -782,6 +835,12 @@ class TestPackedDSAInvocation(unittest.TestCase):
             DeepseekSparseAttention(**settings, cp_comm_overlap=True, relay_index_k=True)
         with self.assertRaisesRegex(ValueError, "cp_comm_overlap"):
             DeepseekSparseAttention(**settings, early_index_k=True)
+        with self.assertRaisesRegex(ValueError, "early_worker_inputs"):
+            DeepseekSparseAttention(**settings, cp_comm_overlap=True, early_index_k=True, early_worker_inputs=True)
+        with self.assertRaisesRegex(ValueError, "early_worker_inputs"):
+            DeepseekSparseAttention(**settings, early_worker_inputs=True)
+        with self.assertRaisesRegex(ValueError, "compact_topk"):
+            DeepseekSparseAttention(config=_config(), compact_topk=True)
         with self.assertRaisesRegex(ValueError, "overlap_main_kv_backward"):
             DeepseekSparseAttention(**settings, cp_comm_overlap=True, overlap_index_k_backward=True)
 

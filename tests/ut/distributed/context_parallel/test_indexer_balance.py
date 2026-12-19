@@ -17,6 +17,7 @@
 from dataclasses import replace
 from itertools import accumulate, product
 import unittest
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -44,6 +45,30 @@ def _best_nine_block_peak(blocks, ratio):
 
 class TestIndexerBalance(unittest.TestCase):
     """Keep original query ownership and peer ordering through compact intervals."""
+
+    def test_compact_result_preserves_slot_order_and_local_bypass(self) -> None:
+        """Round-trip document IDs at both signed boundaries, interior -1 and zero-row peers."""
+        for width, count in product((5, 6), (0, 1)):
+            with self.subTest(width=width, count=count):
+                route = Mock(input_splits=(0, count), output_splits=(0, count))
+                source = torch.arange(count)
+                local = torch.arange(count, 2)
+                rows = (source, source, local, local)
+                exchange = indexer_balance.IndexerInputExchange(route, rows, None, 2, (), (), ())
+                ids = torch.tensor([[65534, 0, -1, 32767, 32768, 1], [2, -1, 8, 9, 10, 3]], dtype=torch.int32)
+                selected = ids[:, :width].contiguous()
+                original = selected.clone()
+                with patch.object(indexer_balance.dist, "all_to_all_single") as collective:
+                    pending = exchange.launch_result(selected, compact=True)
+                    recv, send = collective.call_args.args[:2]
+                    self.assertEqual(send.shape, (count, width if width % 2 else width // 2))
+                    recv.copy_(send)
+                    restored = pending.wait()
+                    collective.return_value.wait.assert_called_once_with()
+                torch.testing.assert_close(selected, original, rtol=0, atol=0)
+                torch.testing.assert_close(restored, original, rtol=0, atol=0)
+                with self.assertRaisesRegex(RuntimeError, "twice"):
+                    pending.wait()
 
     def tearDown(self) -> None:
         """Do not retain routing or device-index cache entries across cases."""

@@ -637,6 +637,7 @@ class _PendingRows:
     receive_rows: torch.Tensor
     work: Any
     consumed: bool = False
+    packed_ids: bool = False
 
     @torch.no_grad()
     def wait(self) -> torch.Tensor:
@@ -646,7 +647,10 @@ class _PendingRows:
         self.consumed = True
         self.work.wait()
         output = self.output
-        output.index_copy_(0, self.receive_rows, self.received)
+        received = self.received
+        if self.packed_ids:
+            received = received.view(torch.int16).to(output.dtype).add_(32767)
+        output.index_copy_(0, self.receive_rows, received)
         self.send = self.received = self.output = self.work = None
         return output
 
@@ -679,22 +683,27 @@ class IndexerInputExchange:
         return tuple(outputs)
 
     @torch.no_grad()
-    def launch_result(self, selected: torch.Tensor) -> _PendingRows:
+    def launch_result(self, selected: torch.Tensor, *, compact: bool = False) -> _PendingRows:
         """Return selection IDs while owner-side differentiable projections run.
 
         Args:
             selected: TopK IDs with one row per worker query, in worker order.
+            compact: Caller guarantees document-local IDs in [-1, 65534] on every rank.
         """
         send_rows, receive_rows, local_sources, local_targets = self.rows
         send = selected.index_select(0, receive_rows).contiguous()
-        received = selected.new_empty((sum(self.route.input_splits), selected.shape[-1]))
+        compact = compact and selected.shape[-1] % 2 == 0
+        if compact:
+            # Preserve every slot, including -1. Send pairs as int32 so HCCL needs no short-integer support.
+            send = send.sub_(32767).to(torch.int16).view(torch.int32)
+        received = send.new_empty((sum(self.route.input_splits), send.shape[-1]))
         work = dist.all_to_all_single(
             received, send, list(self.route.input_splits), list(self.route.output_splits),
             group=self.group, async_op=True,
         )
         output = selected.new_empty((self.owner_queries, selected.shape[-1]))
         output.index_copy_(0, local_sources, selected.index_select(0, local_targets))
-        return _PendingRows(send, received, output, send_rows, work)
+        return _PendingRows(send, received, output, send_rows, work, packed_ids=compact)
 
 
 @torch.no_grad()

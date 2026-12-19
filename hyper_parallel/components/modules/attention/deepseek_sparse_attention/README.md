@@ -43,6 +43,8 @@ plan_overrides:
 | `defer_q_absorption` | `false` | 先提交 CP 通信，再做主 Q 与 K 权重的吸收 BMM。要求开启 `cp_comm_overlap`。 |
 | `overlap_main_kv_backward` | `false` | 主 dKV 回传期间计算 KLGrad。要求开启 `indexer_kl_backward`、`cp_comm_overlap` 并使用主 KV A2AV。 |
 | `early_index_k` | `false` | 在主分支投影前提交 Index K，均衡时在 Q 升维前提交 worker 输入。要求开启 `cp_comm_overlap`。 |
+| `early_worker_inputs` | `false` | 先发 worker 输入，再投影并提交 Index K。要求均衡和 `cp_comm_overlap`，与 `early_index_k` 互斥。 |
+| `compact_topk` | `false` | 开启均衡时可将远端返回的两个文档内 TopK ID 打包到一个 int32。长文档或奇数列自动回退。 |
 | `relay_index_k` | `false` | 跨节点只发送一份重复请求的 K，在目标节点分发。要求均衡、Index K A2AV、通信重叠和节点编号。 |
 | `overlap_index_k_backward` | `false` | 用主 Q 吸收的反向 BMM 覆盖 owner dIndex K 回传。要求均衡、Index K A2AV、`overlap_main_kv_backward` 和 `defer_q_absorption`。 |
 | `skip_unlogged_kl` | `false` | 未采集稀疏 KL 时，普通训练路径也可跳过 CANN 额外的 FP32 标量计算。仍计算学生梯度。 |
@@ -158,7 +160,7 @@ CP 按序列维切分输入和输出，不切分参数。例如 TP2 × CP2 时�
 
 ### 前向通信与计算顺序
 
-以下为稀疏训练、非共享 Indexer、开启均衡及 `cp_comm_overlap=True`、未开启提前发 K 的首次前向。
+以下为稀疏训练、非共享 Indexer、开启均衡及 `cp_comm_overlap=True`、两个提前发送选项均关闭的首次前向。
 
 1. 本地 `linear_qkv` 一次生成低秩 Q、latent KV 和 RoPE K。Q 归一化后经 `q_b_proj` 升维，
    再把 `kv_b_proj` 的 K 权重吸收到主 Q。KV 归一化、主 Q/K 旋转和 Index K、weights 的准备
@@ -180,7 +182,17 @@ CP 按序列维切分输入和输出，不切分参数。例如 TP2 × CP2 时�
 4. 若开启 `defer_q_absorption`，在通信提交后计算主 Q 吸收 BMM。worker 拿到输入即可重投影，
    等到 Index K 后选点。TopK 回传后的 owner 计算顺序保持不变。
 
-这只移动独立计算的时间，不新建 CP 组或另开通信流。提前发送 Index K 也可能让 worker 输入排在其后，
+设置 `early_worker_inputs: true` 且关闭 `early_index_k` 时，先执行上述第 2 步，再执行第 1 步。
+当两笔传输共用通信流且 Index K 较慢时，worker 可以先恢复输入并投影 Index Q，在 LI 前才消费 Index K。
+当 Index K 能在低秩投影期间传完时，先发送它也可能更合适。复用缓存 TopK 的重放保持前向的投影顺序，
+跳过 worker 分发、LI 和 TopK 回传。
+
+`compact_topk: true` 使用全组相同的文档长度判断返回格式。最长文档不超过 65535 且 TopK 为偶数时，
+将文档内 ID 范围 `[-1, 65534]` 平移到 signed int16，每两个槽位按位组成一个 int32 传输。
+owner 恢复原 dtype、原顺序与所有 `-1`，旁路行不编码。超出边界时整组保留原格式。
+它只减少远端 TopK 有效载荷，编码、解码与临时缓冲仍有成本。
+
+以上选项均沿用已有 CP 组和通信流。提前发送 Index K 也可能让 worker 输入排在其后，
 要比较最慢卡完成 LI 和 SFA 的时间。中继使用前先核对跨机传输减少是否抵消节点内代价。
 
 关闭均衡时没有 worker 输入和 TopK 回传，owner 用本地 Index Q 选点。开启通信重叠时，

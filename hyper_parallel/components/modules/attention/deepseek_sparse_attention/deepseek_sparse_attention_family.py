@@ -33,7 +33,7 @@ from hyper_parallel.models.replacement import module_replacement
 
 def _validate_sparse_cp_options(options: Mapping[str, Any], tp_size: int) -> None:
     """Validate advanced transport/selection independently of parameter sharding."""
-    advanced = (options.get("early_index_k", False)
+    advanced = (options.get("early_index_k", False) or options.get("early_worker_inputs", False)
                 or options.get("defer_q_absorption", False)
                 or options.get("indexer_load_balance", "none") != "none"
                 or options.get("main_kv_comm", "all_gather") != "all_gather"
@@ -144,7 +144,7 @@ def DeepseekSparseAttention(  # pylint: disable=invalid-name
     indexer_kl_backward: bool = False, defer_q_absorption: bool = False, overlap_main_kv_backward: bool = False,
     indexer_placement: str = "none", indexer_node_ids: tuple[int, ...] | None = None,
     early_index_k: bool = False, relay_index_k: bool = False, overlap_index_k_backward: bool = False,
-    skip_unlogged_kl: bool = False,
+    skip_unlogged_kl: bool = False, early_worker_inputs: bool = False, compact_topk: bool = False,
 ) -> nn.Module:
     """Build a local or CP member while retaining V3.2 source and checkpoint contracts.
 
@@ -172,6 +172,8 @@ def DeepseekSparseAttention(  # pylint: disable=invalid-name
         indexer_placement: Keep the original groups or optimize them for rank or node locality.
         indexer_node_ids: Physical node ID of each rank, in CP group order.
         early_index_k: Submit sparse Index K before the main projections.
+        early_worker_inputs: Send balanced qr before projecting Index K.
+        compact_topk: Pack document-local TopK IDs in 16 bits when the whole batch fits.
         relay_index_k: Deliver each remote Index K row once per destination node.
         overlap_index_k_backward: Return owner Index K gradients during the absorbed Q BMM backward.
         skip_unlogged_kl: Skip the extra stable scalar calculation for unobserved sparse KL edges.
@@ -192,6 +194,7 @@ def DeepseekSparseAttention(  # pylint: disable=invalid-name
         overlap_main_kv_backward=overlap_main_kv_backward, indexer_placement=indexer_placement,
         indexer_node_ids=indexer_node_ids, early_index_k=early_index_k, relay_index_k=relay_index_k,
         overlap_index_k_backward=overlap_index_k_backward, skip_unlogged_kl=skip_unlogged_kl,
+        early_worker_inputs=early_worker_inputs, compact_topk=compact_topk,
     )
 
 

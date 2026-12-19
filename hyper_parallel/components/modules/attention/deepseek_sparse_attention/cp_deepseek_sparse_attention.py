@@ -234,7 +234,8 @@ class CPDeepseekSparseAttentionModule(DeepseekSparseAttentionModule):
             )
         balanced = metadata.batch_plan.for_ratio(1).worker_route is not None
         defer_absorption = self.defer_q_absorption and self._index_share_leader is None and self._tp_size == 1
-        if self.early_index_k and self._index_share_leader is None and self._tp_size == 1:
+        if ((self.early_index_k or self.early_worker_inputs)
+                and self._index_share_leader is None and self._tp_size == 1):
             # Keep async handles entirely inside exchange_attention, even on checkpoint replay.
             return SparseAttentionInputs(
                 (), (), metadata, False, position_embeddings=position_embeddings,
@@ -308,7 +309,7 @@ class CPDeepseekSparseAttentionModule(DeepseekSparseAttentionModule):
         return _PendingMainBanks(receipts, inputs.metadata.key_ranges if plan.main_route is None else None)
 
     def _select_worker_queries(self, exchange: Any, worker: tuple,
-                               selection_key: torch.Tensor, key_plan: Any) -> Any:
+                               selection_key: torch.Tensor, key_plan: Any, compact: bool = False) -> Any:
         """Produce document-local IDs and launch their return without repeating LI at the owner."""
         query, weights = worker
         if query is None:
@@ -321,7 +322,7 @@ class CPDeepseekSparseAttentionModule(DeepseekSparseAttentionModule):
                 selected = dsa_indexer_packed(
                     query, selection_key, weights, None, None, self.index_topk, segments=segments,
                 )[0][:, 0]
-        return exchange.launch_result(selected)
+        return exchange.launch_result(selected, compact=compact)
 
     @staticmethod
     def _consume_index_bank(pending: Any, inputs: SparseAttentionInputs) -> tuple:
@@ -370,31 +371,43 @@ class CPDeepseekSparseAttentionModule(DeepseekSparseAttentionModule):
             query, query_rope = query.contiguous(), query_rope.contiguous()
         return index_query, query, query_rope
 
+    def _project_and_launch_index_key(self, inputs: SparseAttentionInputs) -> tuple:
+        """Keep the K branch independent of the low-rank projection and worker exchange."""
+        key = _apply_index_query_rope(
+            self._project_index_key(inputs.early_hidden), inputs.position_embeddings,
+            self.qk_rope_head_dim, self.index_rotary_interleaved,
+        )
+        inputs = replace(inputs, index_states=(None, key, inputs.index_states[2]), early_hidden=None)
+        return inputs, self._launch_index_bank(inputs)
+
     def _launch_staged_inputs(self, inputs: SparseAttentionInputs, balanced: bool,
                               replay: bool) -> tuple:
-        """Place Index K before linear_qkv and worker transfers before the Q up-projection."""
+        """Post the first ready operand and cover the second transfer with main Q up-projection."""
         hidden, embeddings = inputs.early_hidden, inputs.position_embeddings
-        key = _apply_index_query_rope(
-            self._project_index_key(hidden), embeddings, self.qk_rope_head_dim, self.index_rotary_interleaved,
-        )
-        inputs = replace(inputs, index_states=(None, key, None), early_hidden=None)
-        pending = self._launch_index_bank(inputs)
-        exchange = None
+        inputs = replace(inputs, index_states=(None, None, None))
+        exchange = pending = None
         try:
+            if not self.early_worker_inputs:
+                inputs, pending = self._project_and_launch_index_key(inputs)
             weights = self._project_index_weights(hidden)
             latents = self._project_latents(hidden)
-            inputs = replace(inputs, query_residual=latents[0], index_states=(None, key, weights))
+            inputs = replace(inputs, query_residual=latents[0], index_states=(None, inputs.index_states[1], weights))
             if balanced and not replay:
                 exchange = self._launch_worker_inputs(inputs)
+            # Replay must keep the forward projection order even when cached IDs suppress the exchange.
+            if self.early_worker_inputs:
+                inputs, pending = self._project_and_launch_index_key(inputs)
             _, states = self._project_main(*latents, use_dense=False, defer_absorption=inputs.pending_absorption)
             query, latent, qr, kr = states
             qr, kr = _apply_attention_rope(qr, kr, embeddings, interleaved=self.rotary_interleaved)
             inputs = replace(inputs, attention_states=(query, latent, qr, kr))
             if not balanced:
-                inputs = replace(inputs, index_states=(self._owner_index_query(inputs), key, weights))
+                query = self._owner_index_query(inputs)
+                inputs = replace(inputs, index_states=(query, inputs.index_states[1], weights))
         except BaseException:
             with torch.no_grad(), ExitStack() as drains:
-                drains.callback(pending.wait)
+                if pending is not None:
+                    drains.callback(pending.wait)
                 if exchange is not None:
                     for transfer in exchange.transfers:
                         drains.callback(transfer.work.wait)
@@ -481,7 +494,11 @@ class CPDeepseekSparseAttentionModule(DeepseekSparseAttentionModule):
         index_query, _, weights = inputs.index_states
         selected = pending_topk = None
         if exchange is not None:
-            pending_topk = self._select_worker_queries(exchange, worker, selection_key.detach(), plan.index_key)
+            # All ranks must derive the wire width from the same global document boundaries.
+            compact = self.compact_topk and max(inputs.metadata.batch_plan.lengths) <= 65535
+            pending_topk = self._select_worker_queries(
+                exchange, worker, selection_key.detach(), plan.index_key, compact,
+            )
         elif not balanced and not inputs.use_dense:
             selected = self._owner_topk(index_query, owner_key, weights, inputs.metadata, self.index_topk)
         if balanced and not self.cp_comm_overlap:

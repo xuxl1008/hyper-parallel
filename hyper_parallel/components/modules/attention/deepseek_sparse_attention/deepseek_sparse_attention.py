@@ -676,7 +676,7 @@ class DeepseekSparseAttentionModule(nn.Module):
         indexer_kl_backward: bool = False, defer_q_absorption: bool = False, overlap_main_kv_backward: bool = False,
         indexer_placement: str = "none", indexer_node_ids: tuple[int, ...] | None = None,
         early_index_k: bool = False, relay_index_k: bool = False, overlap_index_k_backward: bool = False,
-        skip_unlogged_kl: bool = False,
+        skip_unlogged_kl: bool = False, early_worker_inputs: bool = False, compact_topk: bool = False,
     ) -> None:
         """Construct native sparse attention parameters, convert a source, or promote a local member.
 
@@ -704,6 +704,8 @@ class DeepseekSparseAttentionModule(nn.Module):
             indexer_placement: Keep the original groups or optimize them for rank or node locality.
             indexer_node_ids: Physical node ID of each rank, in CP group order.
             early_index_k: Submit sparse Index K before the main projections.
+            early_worker_inputs: Send balanced qr before projecting Index K.
+            compact_topk: Pack document-local TopK IDs in 16 bits when the whole batch fits.
             relay_index_k: Deliver each remote Index K row once per destination node.
             overlap_index_k_backward: Return owner Index K gradients during the absorbed Q BMM backward.
             skip_unlogged_kl: Skip the extra stable scalar calculation for unobserved sparse KL edges.
@@ -735,7 +737,7 @@ class DeepseekSparseAttentionModule(nn.Module):
             raise ValueError("defer_q_absorption and overlap_main_kv_backward require cp_comm_overlap=True")
         self.defer_q_absorption = defer_q_absorption
         self.overlap_main_kv_backward = overlap_main_kv_backward
-        for flag in (early_index_k, relay_index_k, overlap_index_k_backward, skip_unlogged_kl):
+        for flag in (early_index_k, early_worker_inputs, relay_index_k, overlap_index_k_backward, skip_unlogged_kl):
             if not isinstance(flag, bool):
                 raise ValueError("Index K schedule and KL flags must be bool")
         if early_index_k and not cp_comm_overlap:
@@ -747,6 +749,12 @@ class DeepseekSparseAttentionModule(nn.Module):
             raise ValueError("relay_index_k requires explicit indexer_node_ids in CP group order")
         if overlap_index_k_backward and not (overlap_main_kv_backward and defer_q_absorption):
             raise ValueError("overlap_index_k_backward requires overlap_main_kv_backward and defer_q_absorption")
+        if early_worker_inputs and (not cp_comm_overlap or indexer_load_balance == "none" or early_index_k):
+            raise ValueError("early_worker_inputs requires balanced CP overlap and early_index_k=False")
+        if not isinstance(compact_topk, bool) or (compact_topk and indexer_load_balance == "none"):
+            raise ValueError("compact_topk must be a bool and requires Indexer balancing when enabled")
+        self.compact_topk = compact_topk
+        self.early_worker_inputs = early_worker_inputs
         self.early_index_k = early_index_k
         self.relay_index_k = relay_index_k
         self.overlap_index_k_backward = overlap_index_k_backward

@@ -15,6 +15,7 @@
 """Optional packetized neighbor exchange for Ascend C KDA."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 from typing import Any, Protocol
 
 import torch
@@ -113,11 +114,16 @@ class KDAOneSided(KDAStateRecursiveDoubling):
             reverse: Whether to follow the backward dependency chain.
         """
         lane, dst, src = self._packet_route(packed, plan, state_shape, reverse)
+        propagate = src is not None and dst is not None and plan.is_transfer_active(plan.local_rank)
+        scope = getattr(type(self.transport), "packet_scope", None)
+        with scope(self.transport, self.packets, propagate) if scope is not None else nullcontext():
+            return self._relay(packed, state_shape, lane, dst, src, propagate)
+
+    def _relay(self, packed, state_shape, lane, dst, src, propagate):
         receive = None
         if src is not None:
             receive = torch.empty(state_shape, dtype=torch.float32, device=self.device)
             self.transport.post(lane[src], receive)
-        propagate = src is not None and dst is not None and plan.is_transfer_active(plan.local_rank)
         state = packed[..., :128].contiguous() if dst is not None else None
         transfer = packed[..., 128:].contiguous() if propagate else None
         width = self.heads // self.packets

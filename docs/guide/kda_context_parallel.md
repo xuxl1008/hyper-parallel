@@ -175,16 +175,27 @@ layer.bind_direct_rd(shard_group=layer.state_mesh.get_group())
 | `two_segments` | Split both directions and preserve the state across the midpoint | One, recompute the first summary on replay |
 | `two_segments` with `cache_segment_boundary=True` | Reuse both initial states on replay | Two |
 | `dual_cp` | Split locally after Ulysses with K equal windows and true boundary dependencies | One, or K with boundary caching |
+| `dual_cp_scan` | Reuse the K forward transitions in reverse | Same entries as `dual_cp`, plus K FP32 transitions |
 
 One FP32 entry occupies `4 × H_local × 128 × 128` bytes. Entry reuse applies within a HyperParallel checkpoint
 scope and saves no projected activations. Splitting requires Ascend C direct RD and a dense B=1 sequence.
-Use `single` for packed documents. The default split has K=2. With `local_state_mode="dual_cp"`, set
+Use `single` for packed documents. The default split has K=2. With `dual_cp` or `dual_cp_scan`, set
 `local_segments` to 2, 4, 8 or 16. After Ulysses, T must be divisible by 64 × K and H_local × K must not exceed 256.
 Pairwise composition produces one rank summary. The returned entry seeds a local scan that supplies all window
 boundaries. Backward composes in reverse order. Splitting can change rounding. Compact replay rebuilds the
-first K−1 local summaries. Pure Ulysses can use local splitting without creating another state group.
+first K−1 local summaries for `dual_cp`. Pure Ulysses can use local splitting without creating another state group.
 For example, CP8 with `ulysses_degree=2, overlap_ulysses=True, local_state_mode="dual_cp", local_segments=4`
 uses a state group of four ranks.
+
+For the optional `local_state_mode="dual_cp_scan"`, leave the rank-level binding at its defaults
+(`summary_mode="native"`, `direct_endpoints=False`). Each window uses FwdH with zero entry to obtain S,
+then FwdH with zero prepared U and identity entry to obtain M. A zero-terminal Dhu obtains G. The reverse
+scan uses the saved M transpose in reverse window order. A compact replay repeats the S pass only.
+Caching all window entries skips both passes on replay. The retained transitions occupy
+`4 × K × H_local × 128 × 128` bytes per rank, independent of token count at fixed K.
+For example, CP8 with `ulysses_degree=8`, H96 and 8192 tokens per original rank uses H12 locally.
+At K=16 the scan operates on 192 logical heads and 4096 tokens and retains 12 MiB of transitions.
+Measure speed and gradient tolerances on your shape. Already saturated heads may see no speedup.
 
 `fused_output_gate=True` selects FLA Triton-Ascend per-head RMSNorm with a sigmoid gate and the source weight
 and epsilon. KimiRMSNormGated and existing sigmoid FLA FusedRMSNormGated modules are supported.

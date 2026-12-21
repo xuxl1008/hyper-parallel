@@ -59,7 +59,7 @@ from .kimi_delta_attention import KimiDeltaAttentionModule
 from .cp_recursive_doubling import KDAStateRecursiveDoubling
 from .direct_rd import DirectTransport, KDAStateDirectRD
 from .onesided import KDAOneSided, PacketTransport
-from .dual_cp import SegmentedStateExchange, validate_local_schedule
+from .dual_cp import SEGMENT_MODES, SegmentedStateExchange, validate_local_schedule
 from .ulysses_pipeline import overlap_kda_inputs
 
 
@@ -153,7 +153,7 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
         self.cp_rank, self.cp_size = self.cp_context.rank, self.cp_context.size
         degree = self._resolve_degree()
         self.ulysses_size, self.state_size = degree, self.cp_size // degree
-        if self.local_state_mode not in ("single", "dual_cp") and self.state_size == 1:
+        if self.local_state_mode not in ("single", *SEGMENT_MODES) and self.state_size == 1:
             raise ValueError("This mode requires an active KDA state group")
         if self.state_size == 1:
             # Pure U has no state exchange. Preserve the requested convolution position.
@@ -1223,7 +1223,7 @@ def _exchange_native_gradient(ctx, ops, inputs, reception, transition=None):
     if ctx.exchange is None:
         return None, None, None
     if isinstance(ctx.exchange, SegmentedStateExchange):
-        return ctx.exchange.terminal_states(ops, inputs, ctx.scale, reception), None, None
+        return ctx.exchange.terminal_states(ops, inputs, ctx.scale, reception, transition), None, None
     gk, qg, kg, weights, grad, dv_local_head = inputs
     maps = None
     if _scan_summaries(ctx.exchange) and ctx.exchange.needs_summary(False):
@@ -1314,7 +1314,7 @@ class _AscendCKDAState(torch.autograd.Function):
                 initial = exchange.info.first_state(initial)
         # A checkpoint replay restores the same tensor from the per-invocation cache.
         # Release the exchange reference so saved tensor hooks control its lifetime.
-        ctx.has_transition = _scan_summaries(exchange) and exchange.local_transition is not None
+        ctx.has_transition = exchange is not None and exchange.local_transition is not None
         if ctx.has_transition:
             finish_options["transition"], exchange.local_transition = exchange.local_transition, None
         output = finish_kda_native_forward(
@@ -1407,7 +1407,7 @@ def ascendc_state_kda(
         p2p_head_chunks: Number of state packets for ordinary P2P; keeps Prepare and summaries unsplit.
         reuse_cp_state_on_recompute: Reuse this forward entry during a HyperParallel checkpoint replay.
         cache_key: Stable caller identity; direct callers otherwise follow invocation order.
-        local_state_mode: Single, dual_cp, two_segments or split_backward on dense direct RD.
+        local_state_mode: Single, dual_cp, dual_cp_scan, two_segments or split_backward on dense direct RD.
         local_segments: Chunk-aligned local window count for dual_cp.
         cache_segment_boundary: Also save the internal window entries on checkpoint replay.
 
@@ -1423,15 +1423,16 @@ def ascendc_state_kda(
     if batch > 1:
         offsets = tuple(index * tokens for index in range(batch + 1))
     scale = query.shape[-1] ** -0.5 if scale is None else float(scale)
-    if local_segments != 2 and local_state_mode != "dual_cp":
-        raise ValueError("Only dual_cp accepts a variable segment count")
-    if local_state_mode in ("dual_cp", "two_segments", "split_backward"):
+    if local_segments != 2 and local_state_mode not in SEGMENT_MODES:
+        raise ValueError("Only dual_cp or dual_cp_scan accepts a variable segment count")
+    if local_state_mode in (*SEGMENT_MODES, "two_segments", "split_backward"):
         if batch != 1 or sequence_info is not None or p2p_head_chunks != 1:
             raise ValueError("Local KDA segments require a dense single sequence without P2P packets")
         exchange = SegmentedStateExchange(cp_mesh, state_cp, tokens, query.shape[2],
                                           reuse=reuse_cp_state_on_recompute, cache_key=cache_key,
                                           cache_boundary=cache_segment_boundary,
-                                          backward_only=local_state_mode == "split_backward", segments=local_segments)
+                                          backward_only=local_state_mode == "split_backward", segments=local_segments,
+                                          scan=local_state_mode == "dual_cp_scan")
         offsets = None if exchange.backward_only else tuple(range(0, tokens + 1, exchange.window))
     else:
         if local_state_mode != "single" or cache_segment_boundary:

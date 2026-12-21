@@ -163,16 +163,26 @@ layer.bind_direct_rd(shard_group=layer.state_mesh.get_group())
 | `two_segments` | 前向和反向各两段，段间保留真实状态依赖 | 1 个入口，重放时再算前半段摘要 |
 | `two_segments` 加 `cache_segment_boundary=True` | 同上，重放时直接使用两个入口 | 2 个入口 |
 | `dual_cp` | Ulysses 后将本地序列分成 K 个等长窗口，保留真实段间依赖 | 默认 1 个入口，显式保存全部时 K 个 |
+| `dual_cp_scan` | 按段折入 head，反向复用每段转移 | 入口同 `dual_cp`，另存 K 个 FP32 转移矩阵 |
 
 一个 FP32 入口占 `4 × H_local × 128 × 128` 字节。仅在 HyperParallel 外层 checkpoint 作用域内缓存。
 未缓存投影。分段要求 Ascend C、direct RD、B=1 的单篇密集序列。默认 K=2。
-`local_state_mode="dual_cp"` 支持 `local_segments=2/4/8/16`，要求重排后 T 能被 64 × K 整除
+`dual_cp` 和 `dual_cp_scan` 均支持 `local_segments=2/4/8/16`，要求重排后 T 能被 64 × K 整除
 且 H_local × K ≤ 256。多文档 TND 继续选用 `single`。
 各段摘要通过树形合并形成一个 rank 级摘要。入口返回后按时间顺序恢复各段的起点。
-反向逆序合并。段间保留真实依赖，浮点结合次序可能改变。只存 rank 入口时重放会重建前 K−1 段摘要。
+反向逆序合并。段间保留真实依赖，浮点结合次序可能改变。`dual_cp` 只存 rank 入口时重放会重建前 K−1 段摘要。
 在纯 Ulysses 下，`dual_cp` 只做本地分段，不创建额外状态组。例如 CP8 配置
 `ulysses_degree=2, overlap_ulysses=True, local_state_mode="dual_cp", local_segments=4`
 时，状态组大小为 4。多层可共享预创建的组和传输资源。
+
+实验配置 `local_state_mode="dual_cp_scan"` 保持 rank 级绑定的默认值
+`summary_mode="native"` 和 `direct_endpoints=False`。每段从零入口用 FwdH 得 S，
+再令已准备的 U 为零、入口为单位阵求 M。反向用零终态 Dhu 得 G，逆序使用各段 M 的转置。
+紧凑重放只再算 S，缓存全部入口时两次扫描都能跳过。每卡保留的转移共
+`4 × K × H_local × 128 × 128` 字节，K 固定时与序列长度无关。
+例如 CP8、`ulysses_degree=8`、H96、每卡 8192 token，重排后 H12，K=16 时摘要按 192 个
+逻辑 head、每段 4096 token 执行，保留 12 MiB 转移。原本 head 并行度充足时可能变慢，
+请按真实形状核对性能和梯度差异。
 
 `fused_output_gate=True` 选择 FLA Triton-Ascend 的逐 head RMSNorm 和 sigmoid 门控，沿用原始权重与 epsilon。
 支持框架的 KimiRMSNormGated 和已有的 FLA sigmoid FusedRMSNormGated。默认沿用源模块实现。

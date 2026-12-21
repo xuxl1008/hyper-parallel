@@ -30,7 +30,7 @@ from hyper_parallel.components.modules.attention.linear_attention_utils.parallel
 )
 from hyper_parallel.components.modules.attention.linear_attention_utils.layer_adapter import validate_backend_options
 from hyper_parallel.models.replacement import module_replacement
-from .dual_cp import validate_local_schedule
+from .dual_cp import SEGMENT_MODES, validate_local_schedule
 from .kimi_delta_attention import KimiDeltaAttentionModule
 
 
@@ -39,7 +39,7 @@ def _validate_schedule_options(options: Any, cp: int, degree: int, protocol: str
     validate_local_schedule(mode, options.get("local_segments", 2), protocol,
                             options.get("cache_segment_boundary", False),
                             options.get("reuse_cp_state_on_recompute", False))
-    if mode != "single" and (cp <= 1 or (cp <= degree and mode != "dual_cp")):
+    if mode != "single" and (cp <= 1 or (cp <= degree and mode not in SEGMENT_MODES)):
         raise ValueError("Invalid local_state_mode or missing active direct_rd state group")
     if options.get("optimize_conv_halo") and cp <= 1:
         raise ValueError("optimize_conv_halo requires context parallelism")
@@ -162,7 +162,7 @@ def KimiDeltaAttention(  # pylint: disable=invalid-name
         ulysses_degree: Head-exchange degree; None selects pure Ulysses scheduling.
         state_cp_method: State exchange including recursive_doubling and Ascend C direct_rd.
         fused_output_gate: Select the optional FLA sigmoid-gated RMSNorm for KimiRMSNormGated.
-        local_state_mode: Single, dual_cp, two_segments or split_backward for dense direct RD.
+        local_state_mode: Single, dual_cp, dual_cp_scan, two_segments or split_backward for dense direct RD.
         local_segments: Number of windows for dual_cp after optional Ulysses redistribution.
         cache_segment_boundary: Save all internal window entries in addition to the external rank entry.
         optimize_conv_halo: Accumulate Ascend C convolution boundary gradients on the affected tokens.

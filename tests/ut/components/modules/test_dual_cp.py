@@ -27,7 +27,7 @@ from hyper_parallel.components.modules.attention.kimi_delta_attention.dual_cp im
 from hyper_parallel.components.modules.attention.linear_attention_utils import cp_state_exchange as state
 
 
-def _scan(cache_both, rank=1, tokens=128, heads=2, backward_only=False):
+def _scan(cache_both, rank=1, tokens=128, heads=2, backward_only=False, use_scan=False):
     peers = (0, 1, 2)
     wire = Mock(size=3, rank=rank, device=torch.device("cpu"), peers=peers)
     with patch.object(rd, "_RoundExchange", return_value=wire):
@@ -38,7 +38,8 @@ def _scan(cache_both, rank=1, tokens=128, heads=2, backward_only=False):
     mesh.get_group.return_value = "dummy"
     executor.scan_affine = Mock(return_value=torch.full((1, heads, 128, 128), 5.0))
     return SegmentedStateExchange(mesh, executor, tokens, heads, reuse=True,
-                              cache_key="layer", cache_boundary=cache_both, backward_only=backward_only)
+                                  cache_key="layer", cache_boundary=cache_both, backward_only=backward_only,
+                                  scan=use_scan)
 
 
 def _maps():
@@ -118,6 +119,45 @@ class TestDualCP(unittest.TestCase):
             end = scan.terminal_states(ops, (raw,) * 6, 1., scan.receive(raw, False))
             self.assertEqual(start[:, 0, 0, 0].tolist(), [sum(range(i + 1)) for i in range(parts)])
             self.assertEqual(end[:, 0, 0, 0].tolist(), [sum(range(i + 2, parts + 1)) for i in range(parts)])
+
+    def test_segment_scan_and_replay(self):
+        """Feature: Dual CP scan summaries.
+        Description: Use two distinct heads, a non-symmetric transfer and a nonzero remote entry.
+        Expectation: Reverse consumes M transpose and replay never repeats the transition scan or network.
+        """
+        for both in (False, True):
+            cache = state._CPEntryCache()
+            raw = torch.ones(1, 2, 128, 128)
+            prepared = SimpleNamespace(kg=raw, w=raw, u=raw, gk=raw)
+            maps = _maps().view(1, 4, 128, 256)
+            shift, matrix = maps.split(128, dim=-1)
+            matrix[0, :, 0, 1] = torch.arange(1, 5)
+            ops = Mock()
+            ops.chunk_fwd_h.side_effect = [(None, None, shift), (None, None, matrix), (None, None, shift)]
+            ops.chunk_gated_delta_rule_bwd_dhu.return_value = None, shift, None
+            first = _scan(both, use_scan=True)
+            with patch.object(state, "bind_cp_recompute_cache", return_value=(cache, False)):
+                entries = first.initial_states(ops, prepared, first.receive(raw, True))
+            self.assertEqual(entries[1, :, 0, 0].tolist(), [16., 56.])
+            call = ops.chunk_fwd_h.call_args_list[1]
+            torch.testing.assert_close(call.args[2], torch.zeros(1, 4, 64, 128))
+            torch.testing.assert_close(call.kwargs["initial_state"], torch.eye(128).expand(1, 4, 128, 128))
+            replay = _scan(both, use_scan=True)
+            with patch.object(state, "bind_cp_recompute_cache", return_value=(cache, True)):
+                restored = replay.initial_states(ops, prepared, replay.receive(raw, True))
+            torch.testing.assert_close(restored, entries, rtol=0, atol=0)
+            self.assertEqual(ops.chunk_fwd_h.call_count, 2 if both else 3)
+            replay.executor.scan_affine.assert_not_called()
+            transition = replay.local_transition
+            expected = matrix.reshape(2, 2, 128, 128).transpose(0, 1).flip(0).transpose(-1, -2)
+            torch.testing.assert_close(transition, expected)
+            self.assertTrue(transition.is_contiguous())
+            terminal = replay.terminal_states(ops, (raw,) * 6, 0.5, replay.receive(raw, False), transition)
+            self.assertEqual(terminal[0, :, 1, 0].tolist(), [30., 65.])
+            self.assertIsNone(ops.chunk_gated_delta_rule_bwd_dhu.call_args.kwargs["dht"])
+            ops.pre_process_bwd_kernel_merged.assert_not_called()
+            with self.assertRaisesRegex(RuntimeError, "forward transitions"):
+                replay.terminal_states(ops, (raw,) * 6, 0.5, (None, None))
 
     def test_backward_only(self):
         """Feature: Local KDA schedules.

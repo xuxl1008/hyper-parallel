@@ -23,6 +23,9 @@ from hyper_parallel.components.modules.attention.linear_attention_utils.cp_state
 from .direct_rd import KDAStateDirectRD
 
 
+SEGMENT_MODES = ("dual_cp", "dual_cp_scan")
+
+
 def validate_local_schedule(mode: str, segments: int, protocol: str, cache_boundary: bool, reuse: bool) -> None:
     """Check the same local scheduling constraints for family and direct construction.
 
@@ -33,15 +36,15 @@ def validate_local_schedule(mode: str, segments: int, protocol: str, cache_bound
         cache_boundary: Retain the internal window boundaries during checkpoint replay.
         reuse: Retain the external CP entry.
     """
-    if mode not in ("single", "two_segments", "dual_cp", "split_backward"):
-        raise ValueError("Expected single, dual_cp, two_segments or split_backward")
+    if mode not in ("single", "two_segments", *SEGMENT_MODES, "split_backward"):
+        raise ValueError("Expected single, dual_cp, dual_cp_scan, two_segments or split_backward")
     if (not isinstance(segments, int) or segments not in (2, 4, 8, 16)
-            or (segments != 2 and mode != "dual_cp")):
-        raise ValueError("Use dual_cp for a configurable segment count of 2, 4, 8 or 16")
+            or (segments != 2 and mode not in SEGMENT_MODES)):
+        raise ValueError("Use dual_cp or dual_cp_scan for a configurable segment count of 2, 4, 8 or 16")
     if mode != "single" and protocol != "direct_rd":
         raise ValueError("Local KDA segmentation requires direct_rd")
     if not isinstance(cache_boundary, bool) or (
-            cache_boundary and (mode not in ("dual_cp", "two_segments") or not reuse)):
+            cache_boundary and (mode not in (*SEGMENT_MODES, "two_segments") or not reuse)):
         raise ValueError("cache_segment_boundary requires forward segmentation and CP entry reuse")
 
 
@@ -69,8 +72,10 @@ class SegmentedStateExchange(NativeStateExchange):
 
     def __init__(self, mesh: Any, executor: KDAStateDirectRD | None, tokens: int, heads: int, *,
                  reuse: bool, cache_key: object, cache_boundary: bool, backward_only: bool = False,
-                 segments: int = 2) -> None:
+                 segments: int = 2, scan: bool = False) -> None:
         """Split one dense document at a native chunk boundary before any communication."""
+        if scan and backward_only:
+            raise ValueError("Dual CP scan requires both forward and backward segments")
         if mesh is not None and not isinstance(executor, KDAStateDirectRD):
             raise ValueError("Dual CP requires direct_rd")
         if mesh is None and (executor is not None or backward_only):
@@ -84,7 +89,8 @@ class SegmentedStateExchange(NativeStateExchange):
         super().__init__(mesh, executor, None, tokens, heads, reuse_cp_state_on_recompute=reuse,
                          cache_key=(cache_key, cache_boundary, backward_only, segments,
                                     getattr(executor, "shard_size", 1)),
-                         algorithm="kda_dual_cp")
+                         algorithm="kda_dual_cp_scan" if scan else "kda_dual_cp")
+        self.scan = scan
         self.segments = segments
         self.window = tokens // segments
         self.cache_boundary = cache_boundary
@@ -110,6 +116,37 @@ class SegmentedStateExchange(NativeStateExchange):
                 entry = _entries(packed[:-1], entry)
         return entry, None, None
 
+    def _forward_scans(self, ops, prepared, replay):
+        """Fold independent segment summaries into the native head dimension."""
+        kg, weight, value, gate = map(self._fold, (prepared.kg, prepared.w, prepared.u, prepared.gk))
+
+        def _last(u, initial):
+            final = ops.chunk_fwd_h(kg, weight, u, gk=gate, initial_state=initial,
+                                    output_final_state=True, use_exp2=True)[2]
+            return final.reshape(self.heads, self.segments, 128, 128).transpose(0, 1)
+
+        state = _last(value, None)
+        if replay:
+            transition = self.local_transition.flip(0).transpose(-1, -2)
+        else:
+            identity = torch.eye(128, device=state.device, dtype=torch.float32)
+            identity = identity.expand(1, self.heads * self.segments, 128, 128).contiguous()
+            transition = _last(torch.zeros_like(value), identity)
+            # Keep exactly one compact reverse map per segment. The entry cache snapshots it at exchange.
+            self.local_transition = transition.transpose(-1, -2).flip(0).contiguous()
+        return torch.cat((state, transition), -1)
+
+    def _reverse_scans(self, ops, inputs, scale, transition):
+        """Obtain G from a zero-terminal Dhu and compose with the saved M transpose."""
+        if transition is None:
+            raise RuntimeError("Dual CP scan backward needs the forward transitions")
+        gate, query, key, weight, grad, dv = map(self._fold, inputs)
+        initial = query.new_zeros((1, self.heads * self.segments, 128, 128))
+        entry = ops.chunk_gated_delta_rule_bwd_dhu(
+            query, key, weight, grad, dv, scale, 64, gK=gate, h0=initial, dht=None, use_exp2=True)[1]
+        state = entry.reshape(self.heads, self.segments, 128, 128).transpose(0, 1).flip(0)
+        return torch.cat((state.float(), transition), -1)
+
     def initial_states(self, ops: Any, prepared: Any, reception: tuple) -> torch.Tensor:
         """Reuse saved entries. Compact replay rebuilds K-1 windows locally without communication.
 
@@ -120,7 +157,9 @@ class SegmentedStateExchange(NativeStateExchange):
         """
         replay = self._replay_entry is not None
         maps = None
-        if not replay:
+        if self.scan and not (replay and self.cache_boundary):
+            maps = self._forward_scans(ops, prepared, replay)
+        elif not replay:
             summary = ops.pre_process_fwd_kernel_merged(
                 self._fold(prepared.kg), self._fold(prepared.w), self._fold(prepared.u),
                 gk=self._fold(prepared.gk), cu_seqlens=(0, self.window))
@@ -128,7 +167,9 @@ class SegmentedStateExchange(NativeStateExchange):
         incoming, _, _ = self.exchange(ops, maps, reception, True, self.rank)
         if self.cache_boundary:
             return incoming
-        if replay and self.segments == 2:
+        if self.scan:
+            first = maps[:-1]
+        elif replay and self.segments == 2:
             summary = ops.pre_process_fwd_kernel_merged(
                 prepared.kg, prepared.w, prepared.u, gk=prepared.gk, cu_seqlens=(0, self.window))
             first = summary.reshape(1, self.heads, 128, 256)
@@ -145,7 +186,8 @@ class SegmentedStateExchange(NativeStateExchange):
         with torch.autocast(device_type=first.device.type, enabled=False):
             return _entries(first, incoming)
 
-    def terminal_states(self, ops: Any, inputs: tuple, scale: float, reception: tuple) -> torch.Tensor | None:
+    def terminal_states(self, ops: Any, inputs: tuple, scale: float, reception: tuple,
+                        transition: torch.Tensor | None = None) -> torch.Tensor | None:
         """Scan G/N in reverse order. A single local Dhu only needs the rank's last terminal.
 
         Args:
@@ -153,10 +195,13 @@ class SegmentedStateExchange(NativeStateExchange):
             inputs: Backward operands in head-major order.
             scale: KDA attention scale.
             reception: Receive buffers and handles owned by this invocation.
+            transition: Reverse-ordered segment transitions saved by the scan path.
         """
         gk, qg, kg, weights, grad, dv = inputs
         maps = None
-        if not self.backward_only or self.needs_summary(False):
+        if self.scan:
+            maps = self._reverse_scans(ops, inputs, scale, transition)
+        elif not self.backward_only or self.needs_summary(False):
             summary = ops.pre_process_bwd_kernel_merged(
                 self._fold(qg), self._fold(kg), self._fold(weights), self._fold(grad), self._fold(dv),
                 scale, 64, gk=self._fold(gk.to(qg.dtype)), cu_seqlens=(0, self.window))

@@ -73,6 +73,8 @@ class DocumentExchange:
 
     method: str
     policy: bool | str = "auto"
+    # Each rank owns its own published state. No group leader packs multiple ranks.
+    width = 1
 
     def __post_init__(self):
         if self.method not in ("neighbor", "sparse", "wide"):
@@ -151,9 +153,10 @@ class _Transaction:
         self.heads = exchange.heads
         self.spec = dict(device=reference.device, dtype=torch.float32)
         self.shape = (1, self.heads, 128, 128)
+        self.head_ranges = exchange.head_ranges
         self.pending, self.matrices = [], {}
         self.packet = self.result = self.entry = self.matrix = None
-        self.handle = None
+        self.gather_handle = self.recv_handle = None
 
     @staticmethod
     def scope():
@@ -166,7 +169,36 @@ class _Transaction:
 
     def offer(self):
         if self.method == "neighbor" and self.path.sources:
-            self.entry = self._post(self.path.sources[-1])
+            self.entry = torch.empty(self.shape, **self.spec)
+            self._post_neighbor(0)
+
+    def _post_neighbor(self, index):
+        begin, end = self.head_ranges[index]
+        src = self.ranks[self.path.sources[-1]]
+        self.recv_handle = dist.irecv(self.entry[:, begin:end], src=src, group=self.group)
+
+    def _publish_neighbor(self, state, matrix):
+        # A packed row has physical batch one. Receive straight into contiguous head views.
+        outgoing = state.float().contiguous() if self.path.destinations else None
+        self.packet = []
+        for index, (begin, end) in enumerate(self.head_ranges):
+            if self.path.through:
+                self.recv_handle.wait()
+                self.recv_handle = None
+            if outgoing is not None:
+                piece = outgoing[:, begin:end]
+                if self.path.through:
+                    piece = _apply(matrix[:, begin:end], self.entry[:, begin:end], piece)
+                self.packet.append(piece)
+                dst = self.ranks[self.path.destinations[0]]
+                self.pending.append(dist.isend(piece, dst=dst, group=self.group))
+            if self.recv_handle is not None:
+                # After a reset the input belongs to another document. Wait only at consumption.
+                self.pending.append(self.recv_handle)
+                self.recv_handle = None
+            # On a shared HCCL stream, posting receive i+1 first can hold back send i.
+            if self.path.sources and index + 1 < len(self.head_ranges):
+                self._post_neighbor(index + 1)
 
     def _join(self):
         for work in self.pending:
@@ -179,20 +211,14 @@ class _Transaction:
         if self.path.through != (matrix is not None):
             raise ValueError("Exactly the non-reset interior ranks need an affine transition")
         if self.method == "neighbor":
-            if self.path.destinations:
-                self.packet = state.float().contiguous()
-                if self.path.through:
-                    self._join()
-                    self.packet = _apply(matrix, self.entry, self.packet)
-                dst = self.ranks[self.path.destinations[0]]
-                self.pending.append(dist.isend(self.packet, dst=dst, group=self.group))
+            self._publish_neighbor(state, matrix)
             return
         row = state.float().contiguous() if self.path.destinations else torch.zeros(self.shape, **self.spec)
         if self.method == "wide":
             row = torch.cat((row, matrix if matrix is not None else torch.zeros_like(row)), dim=0)
         self.packet = row
         self.result = row.new_empty((len(self.ranks) * row.shape[0], *row.shape[1:]))
-        self.handle = dist.all_gather_into_tensor(self.result, row, group=self.group, async_op=True)
+        self.gather_handle = dist.all_gather_into_tensor(self.result, row, group=self.group, async_op=True)
         if self.method == "sparse":
             # All ranks enqueue the same collective first. Only consumers past the
             # first incoming fragment need a matrix, in their actual scan order.
@@ -203,8 +229,8 @@ class _Transaction:
                     self.pending.append(dist.isend(self.matrix, dst=self.ranks[dst], group=self.group))
 
     def consume(self):
-        if self.handle is not None:
-            self.handle.wait()
+        if self.gather_handle is not None:
+            self.gather_handle.wait()
         self._join()
         if self.method == "neighbor" or not self.path.sources:
             return self.entry
@@ -314,8 +340,10 @@ def document_scan(exchange: Any, scale: float, bound: float, inputs: tuple) -> t
         bound: Safe gate bound.
         inputs: Token tensors followed by A_log and dt_bias.
     """
-    if exchange.info is None or exchange.size < 2 or exchange.batch_size != 1 or len(exchange.head_ranges) != 1:
-        raise ValueError("Document exchange requires a packed single batch, one state packet and a CP mesh")
+    if exchange.info is None or exchange.size < 2 or exchange.batch_size != 1:
+        raise ValueError("Document exchange requires a packed single batch and a CP mesh")
+    if exchange.executor.method != "neighbor" and len(exchange.head_ranges) != 1:
+        raise ValueError("Document AllGather requires a single state packet")
     cut = endpoint_cut(exchange.info, exchange.executor.policy)
     if cut is not None:
         return split_endpoints(exchange, cut, scale, bound, inputs)

@@ -13,12 +13,18 @@
 # limitations under the License.
 # ============================================================================
 """Check packed sparse affine scans without an accelerator or process group."""
+from types import SimpleNamespace
 from unittest import TestCase
+from unittest.mock import Mock, patch
+
+import torch
+import torch.distributed as dist
 
 from hyper_parallel.components.modules.attention.kimi_delta_attention.document_exchange import (
     DocumentExchange, document_path,
 )
 from hyper_parallel.components.modules.attention.kimi_delta_attention.document_endpoints import endpoint_cut
+from hyper_parallel.components.modules.attention.linear_attention_utils.cp_state_exchange import NativeStateExchange
 from hyper_parallel.components.modules.attention.linear_attention_utils.sequence_layout import (
     PackedDocumentInfo, PackedSequenceInfo,
 )
@@ -26,6 +32,39 @@ from hyper_parallel.components.modules.attention.linear_attention_utils.sequence
 
 class TestDocumentExchange(TestCase):
     """Direction-specific control edges and matrix consumers."""
+
+    def test_neighbor_packets(self):
+        """Feature: Unequal head packets on a real document cut.
+        Description: Emulate both directions on a non-contiguous three-rank mesh.
+        Expectation: Only through ranks wait before sending. Every handle is drained.
+        """
+        mesh = SimpleNamespace(rank_list=(0, 2, 4), get_group=lambda: None, get_local_rank=lambda: 1, size=lambda: 3)
+        for forward in (True, False):
+            for through in (True, False):
+                sends, receives, completed = [], [], []
+
+                def post(buffer, src, group):
+                    receives.append(src)
+                    return Mock(wait=lambda: (buffer.fill_(3), completed.append(src)))
+
+                def send(buffer, dst, group):
+                    self.assertEqual(completed.count(0 if forward else 4), len(sends) + 1 if through else 0)
+                    sends.append(buffer)
+                    return Mock(wait=lambda: completed.append(dst))
+
+                info = PackedSequenceInfo((0, 12) if through else (0, 6, 12), 4, 8)
+                executor = DocumentExchange("neighbor")
+                exchange = NativeStateExchange(mesh, executor, info, 4, 5, 3)
+                state = torch.ones(1, 5, 128, 128)
+                relay = executor.relay(exchange, forward, state)
+                with patch.object(dist, "irecv", post), patch.object(dist, "isend", send):
+                    relay.offer()
+                    relay.publish(state, torch.eye(128).expand_as(state) if through else None)
+                    self.assertTrue(torch.equal(relay.consume(), 3 * state))
+                self.assertEqual(receives, [0 if forward else 4] * 3)
+                self.assertEqual(sorted(completed), [0, 0, 0, 4, 4, 4])
+                self.assertEqual([v.size(1) for v in sends], [1, 2, 2])
+                self.assertTrue(torch.equal(torch.cat(sends, dim=1), state * (4 if through else 1)))
 
     def test_exhaustive(self):
         """Feature: Sparse routing under arbitrary real resets.

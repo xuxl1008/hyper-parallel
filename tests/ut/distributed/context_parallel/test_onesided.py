@@ -13,14 +13,20 @@
 # limitations under the License.
 # ============================================================================
 """Mocked one-sided KDA packets, reset semantics and transport initialization."""
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
 import torch
 
 from hyper_parallel.components.modules.attention.kimi_delta_attention import cp_recursive_doubling as rd
+from hyper_parallel.components.modules.attention.kimi_delta_attention import pull_exchange as pull
 from hyper_parallel.components.modules.attention.kimi_delta_attention.ccu_transport import KDACcuTransport
+from hyper_parallel.components.modules.attention.kimi_delta_attention.cp_kimi_delta_attention import (
+    CPKimiDeltaAttentionModule,
+)
 from hyper_parallel.components.modules.attention.kimi_delta_attention.onesided import KDAOneSided
+from hyper_parallel.components.modules.attention.linear_attention_utils.sequence_layout import PackedSequenceInfo
 
 
 def _chain(rank, packets=4, summary_mode="native"):
@@ -36,6 +42,43 @@ def _chain(rank, packets=4, summary_mode="native"):
 
 class TestOneSided(TestCase):
     """A state packet may depend on the head document only if the tail has not reset."""
+
+    def test_pull_event_order(self):
+        """Publish reset exits before local compute. Through ranks relay without either extra event."""
+        ranks = (2, 3, 7)
+        arena = Mock(ranks=ranks, state_shape=(1, 4, 128, 128), packets=4)
+        mesh = Mock(rank_list=ranks)
+        mesh.get_group.return_value = arena.group
+        layer = SimpleNamespace(state_mesh=mesh, backend="ascendc", state_cp_method="p2p", local_state_mode="single",
+                                p2p_head_chunks=1, num_v_heads=4, ulysses_size=1)
+        bind = CPKimiDeltaAttentionModule.bind_state_pull
+        bind(layer, arena, batch_reset=True)
+        self.assertTrue(layer.state_cp.batch_reset)
+        with self.assertRaises(ValueError):
+            bind(layer, arena, summary_mode="scan", batch_reset=True)
+        bind(layer, arena, summary_mode="scan")
+        state = torch.zeros(arena.state_shape)
+        for forward in (True, False):
+            for through in (True, False):
+                arena.reset_mock()
+                offsets = (0, 192) if through else (0, 96, 192)
+                exchange = SimpleNamespace(executor=layer.state_cp, ranks=ranks, group=arena.group, batch_size=1,
+                                           rank=1, size=3, heads=4, info=PackedSequenceInfo(offsets, 64, 128))
+                tx = layer.state_cp.relay(exchange, forward, state)
+                with patch.object(pull.torch, "npu", create=True) as npu:
+                    tx.offer()
+                    tx.publish(state, state if through else None)
+                    arena.relay_stream.wait_event.assert_not_called()
+                    if through:
+                        arena.caller_stream.wait_event.assert_not_called()
+                    else:
+                        arena.caller_stream.wait_event.assert_called_once_with(arena.begin.return_value.last_event)
+                    tx.consume()
+                    if through:
+                        npu.Event.assert_not_called()
+                    else:
+                        arena.relay_stream.wait_event.assert_called_once_with(npu.Event.return_value)
+                    arena.begin.return_value.finish.assert_called_once()
 
     def test_packet_order_and_resets(self):
         """Feature: One-sided KDA transport.

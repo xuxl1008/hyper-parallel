@@ -52,11 +52,13 @@ from hyper_parallel.components.modules.attention.linear_attention_utils.parallel
 from hyper_parallel.components.modules.attention.linear_attention_utils.sequence_layout import (
     PackedSequenceInfo, resolve_packed_sequence, plan_packed_summary_exchange, local_chunk_metadata,
 )
+from hyper_parallel.core.context_parallel.onesided import StatePullArena
 from hyper_parallel.core.dtensor.device_mesh import DeviceMesh
 from hyper_parallel.distributed.context_parallel.collectives import exchange_sequence_heads
 from hyper_parallel.distributed.module_binding import ParallelModuleSpec
 from .document_endpoints import endpoint_cut, split_endpoints
 from .document_exchange import DocumentExchange, document_scan, packed_state_route
+from .pull_exchange import PullDocuments, PullExchange, PullState
 from .kimi_delta_attention import KimiDeltaAttentionModule
 from .cp_recursive_doubling import KDAStateRecursiveDoubling
 from .direct_rd import DirectTransport, KDAStateDirectRD
@@ -195,8 +197,39 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
                                     self.p2p_head_chunks, summary_mode=summary_mode,
                                     document_endpoints=document_endpoints)
 
+    def bind_state_pull(self, arena: StatePullArena, *, summary_mode: str = "native",
+                        batch_reset: bool = False) -> None:
+        """Bind the optional Ascend SHMEM reader once, after binding the P2P mesh.
+
+        Args:
+            arena: Caller-owned arena for the exact state group. It controls the
+                number of transfer packets. Keep the layer's p2p_head_chunks at one.
+            summary_mode: "native" for the standard summaries or "scan" for packed
+                document scans with endpoint reuse. Both require physical batch one.
+            batch_reset: Submit an independent native publication and immediate read
+                together. Scan consumers may run much later and keep separate reads.
+        """
+        if (self.backend != "ascendc" or self.state_cp_method != "p2p" or self.state_mesh is None
+                or self.local_state_mode != "single" or self.p2p_head_chunks != 1):
+            raise ValueError("Bind single-segment Ascend C P2P with p2p_head_chunks=1 before state pull")
+        if summary_mode not in ("native", "scan") or not isinstance(batch_reset, bool):
+            raise ValueError("Expected native or scan summaries and a boolean batch_reset")
+        if summary_mode == "scan" and batch_reset:
+            raise ValueError("Document scans schedule independent receives at consumption")
+        if (arena.group is not self.state_mesh.get_group() or arena.ranks != tuple(self.state_mesh.rank_list)
+                or arena.state_shape != (1, self.num_v_heads // self.ulysses_size, 128, 128)):
+            raise ValueError("State-pull group, rank order or head count mismatch")
+        arena.check_stream()
+        if summary_mode == "scan":
+            self.state_cp = PullDocuments("neighbor", arena=arena)
+        else:
+            self.state_cp = PullState(arena, batch_reset=batch_reset)
+
     def bind_document_exchange(self, *, sparse_transitions: bool = True, policy: bool | str = "auto") -> None:
-        """Opt in to packed, one-packet Ascend C training on an ordered state mesh.
+        """Opt in to packed Ascend C training on an ordered state mesh.
+
+        P2P uses p2p_head_chunks to packetize ready states, leaving Prepare and local
+        scans intact. AllGather uses the full head dimension.
 
         Args:
             sparse_transitions: For AllGather, send M only to affected ranks via P2P.
@@ -205,8 +238,10 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
                 or "three" to separate the independent body.
         """
         if (self.backend != "ascendc" or self.state_mesh is None or self.local_state_mode != "single"
-                or self.p2p_head_chunks != 1 or self.state_cp_method not in ("p2p", "allgather")):
-            raise ValueError("Bind a single-packet Ascend C P2P or AllGather group before packed exchange")
+                or self.state_cp_method not in ("p2p", "allgather")):
+            raise ValueError("Bind an Ascend C P2P or AllGather group before packed exchange")
+        if self.state_cp_method != "p2p" and self.p2p_head_chunks != 1:
+            raise ValueError("Document AllGather requires a single state packet")
         if not isinstance(sparse_transitions, bool):
             raise ValueError("sparse_transitions must be a bool")
         method = "neighbor" if self.state_cp_method == "p2p" else ("sparse" if sparse_transitions else "wide")
@@ -1426,6 +1461,8 @@ def _check_native_inputs(query, key, value, gate, beta, sequence_info):
 
 
 def _native_packets(state_cp, batch, p2p_head_chunks):
+    if isinstance(state_cp, (PullDocuments, PullState)) and (batch != 1 or p2p_head_chunks != 1):
+        raise ValueError("State pull requires batch one and packetization by the arena only")
     if isinstance(state_cp, KDAOneSided):
         if batch != 1 or state_cp.packets != p2p_head_chunks:
             raise ValueError("One-sided KDA requires batch one and its bound packet count")
@@ -1492,10 +1529,11 @@ def ascendc_state_kda(
         p2p_head_chunks = _native_packets(state_cp, batch, p2p_head_chunks)
         scan = (batch == 1 and isinstance(state_cp, (KDAStateDirectRD, KDAOneSided))
                 and state_cp.summary_mode == "scan")
-        exchange = _NativeStateExchange(cp_mesh, state_cp, sequence_info, tokens, query.shape[2],
-                                        p2p_head_chunks, reuse_cp_state_on_recompute=reuse_cp_state_on_recompute,
-                                        cache_key=cache_key, algorithm="kda:scan" if scan else "kda",
-                                        batch_size=batch)
+        exchange_type = PullExchange if isinstance(state_cp, PullState) else _NativeStateExchange
+        exchange = exchange_type(
+            cp_mesh, state_cp, sequence_info, tokens, query.shape[2], p2p_head_chunks,
+            reuse_cp_state_on_recompute=reuse_cp_state_on_recompute, cache_key=cache_key,
+            algorithm="kda:scan" if scan else "kda", batch_size=batch)
     metadata = local_chunk_metadata(offsets, batch * tokens)
     # Local packing preserves the state mesh: every sample still follows its
     # own cross-rank chain. Parameters retain their original head dimensions.

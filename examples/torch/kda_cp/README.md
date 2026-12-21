@@ -100,6 +100,39 @@ order = plan_document_order(lengths, tokens_per_rank=8192, ranks_per_host=8)
 batch = reorder_packed_window(batch, order)
 ```
 
+### Native P2P and AllGather
+
+Pass the updated global offsets through the packed sequence runtime when sharding
+the row. For example, take four ranks with 64 tokens each, two ranks per host and
+document lengths `[32, 128, 32, 64]`. The second document spans ranks 0, 1 and 2.
+Moving that document to the start aligns its end with the host boundary. It now
+spans ranks 0 and 1. The two remaining 32-token documents fit together on rank 2.
+
+The ordinary native `state_cp_method="p2p"` and `"allgather"` paths use these
+boundaries directly. Neither requires a new group or a call to
+`bind_document_exchange`. Keep the same method and packet count across the group.
+The largest document span below counts consecutive state ranks after any
+Ulysses exchange.
+
+| Largest span | P2P | AllGather |
+| --- | --- | --- |
+| One rank | Skip state traffic | Skip the entire collective |
+| Two ranks | Transfer only on connected edges | Gather one state per rank and read the adjacent entry |
+| Three or more ranks | Relay each dependent packet in order | Gather full maps and merge the required prefix or suffix |
+
+At a shard containing the end of A and the beginning of B, B starts from zero.
+For multiple P2P head packets, submit every B packet before explicitly waiting
+for A. Reverse the roles in backward. The receiver still waits before it reads
+the A entry. Backend stream ordering can limit overlap. A one-packet run is a
+useful control for a group with no interior relay.
+
+When a collective is required, all ranks supply the same width, including a zero
+row for a rank with no consumer. The narrower gather reduces transmitted columns.
+Active producers still call the original summary operators. A slow collective
+participant can still delay the entire group.
+
+### Optional Direct RD routing
+
 After binding an Ascend C layer with `state_cp_method="direct_rd"`, Ulysses degree one,
 one packet and `local_state_mode="single"`, opt in once before training.
 
@@ -118,11 +151,20 @@ memory and reordered output and gradient accuracy on the target data.
 
 ### Explicit protocols and endpoint scheduling
 
-For a fixed packed run, bind a one-packet `"p2p"` or `"allgather"` layer and call
-`layer.bind_document_exchange(policy="auto")`. The former uses matched neighbor
-receives and sends. The latter gathers one state per rank and sends a transition
-matrix only to consumers past an interior rank. The fixed mode requires batch
-one with global packed offsets on every call. For an existing one-sided transport,
+For a fixed packed run, call `layer.bind_document_exchange(policy="auto")` after
+`bind_parallel`. This mode requires physical batch one and global packed offsets.
+
+- For `state_cp_method="p2p"`, set `p2p_head_chunks` at layer construction. Start
+  with one packet and compare four on long chains. The count cannot exceed the
+  local heads after Ulysses. Prepare and the local scans use all those heads.
+  The relay receives head slices directly into one FP32 entry, applies a
+  through rank's transition to each ready slice, and posts its send before the
+  next receive. Reset ranks can send their own exit independently.
+- For `state_cp_method="allgather"`, keep one packet. With the default sparse
+  transitions the group gathers one state per rank and sends a transition
+  matrix only to consumers past an interior rank.
+
+For an existing one-sided transport,
 use `layer.bind_onesided_p2p(transport, summary_mode="scan", document_endpoints="auto")`
 instead. Use the same mode and packet count on every rank.
 
@@ -133,3 +175,87 @@ document must propagate the incoming state. The automatic cut policy can keep th
 whole scan when extra launches are costly. Set the endpoint policy to `False` to
 disable cuts, or `"three"` to isolate both boundary documents when possible.
 This changes operation order and can change floating-point rounding.
+
+### Optional SHMEM read transport for Ascend C KDA
+
+Use a single-segment Ascend C P2P layer after `bind_parallel`. The layer keeps
+`p2p_head_chunks=1`. A caller-owned arena splits the ready state into contiguous
+head packets. This path uses remote reads. The CCU example above uses remote writes.
+Neither changes the default HCCL path.
+
+The optional CMake target builds the device code for Ascend 910B. Use the CANN
+environment, the active Torch and torch-npu Python environment and a compatible
+external SHMEM SDK. The local check used SHMEM
+`d30702bb55d0c9ce028a241ea608ae38dbaebc8e` with the
+[runtime symbol adaptation](https://github.com/mindspore-ai/hyper-parallel/blob/c110646fbfc1fcfaec2497e5b344ac81c5bb7b1e/hyper_parallel/core/multicore/shmem/_build/patches/cann_runtime_symbols.patch).
+Build from the checkout root. Ordinary imports do not load the extension.
+
+```bash
+cmake -S hyper_parallel/core/context_parallel/onesided_native -B build/kda_onesided \
+  -DPython3_EXECUTABLE="$(command -v python)" -DSHMEM_SDK="${SHMEM_SDK}"
+cmake --build build/kda_onesided -j2
+export PYTHONPATH="$PWD/build/kda_onesided:${PYTHONPATH:-}"
+```
+
+Set `SHMEM_UID_SESSION_ID` and `STATE_PULL_BOOTSTRAP` to two distinct, unused
+SDK endpoints reachable by the state group. The endpoints must also differ from
+the HCCL ports. Configure all members identically.
+
+```python
+import os
+
+from hyper_parallel.core.context_parallel.onesided import StatePullArena
+
+arena = StatePullArena(
+    layer.state_mesh.get_group(),
+    (1, layer.num_v_heads, 128, 128),  # Ulysses degree one
+    packets=4,
+    bootstrap_uri=os.environ["STATE_PULL_BOOTSTRAP"],
+    batch_submission=True,
+)
+layer.bind_state_pull(arena, summary_mode="scan")
+# Run packed forward, checkpoint replay and backward on the binding stream.
+# Close collectively after all participating layers have finished.
+arena.close()
+```
+
+- Use physical batch one and K=V=128. The tested configuration is one host,
+  Ulysses degree one, with a chronological state mesh. Initialization checks
+  adjacent peer accessibility. One process can own one SHMEM domain at a time.
+- `summary_mode="scan"` requires global packed offsets. On independent document
+  exits the compute stream waits for publication before launching its remaining
+  large kernels. The incoming document waits on the relay stream at consumption.
+  A continuous document still relays each incoming packet as soon as possible.
+  A through rank saves an FP32 transition for backward. Scan arithmetic can
+  change rounding relative to the dedicated summary operators.
+- `summary_mode="native"` keeps dedicated summaries. In this mode only,
+  `batch_reset=True` can submit the independent publication and the immediately
+  needed read together. The option defaults to false. Benchmark the full core
+  because reducing host work may have little effect on the slowest rank.
+- Use the same directional call order across ranks, including isolated shards.
+  Share the arena across sequential layers. Keep it alive through backward and
+  call `close()` on every participant before destroying its process group.
+
+### Guarded whole-document placement
+
+For a single host with Ulysses degree one, run this in the CPU collator before
+padding and splitting the row. Only independently supervised whole documents
+may move. Preserve the inverse order if the caller needs the original sample order.
+
+```python
+from examples.torch.kda_cp.document_packing import plan_guarded_order
+from examples.torch.kda_cp.packing import reorder_packed_window
+
+lengths = batch["cu_seq_lens"].flatten().diff().tolist()
+order = plan_guarded_order(lengths, tokens_per_rank=8192, ranks=8, eliminate_only=True)
+if order != tuple(range(len(lengths))):
+    batch = reorder_packed_window(batch, order)
+```
+
+Pad the unused suffix independently at physical rank cuts, then rebuild global
+offsets. All layers use the same order. The planner protects the busiest rank's
+fragment and 64-token chunk counts. With `eliminate_only=True`, accept a change
+only when every edge disappears or when the last through rank disappears.
+The latter removes the need for a transition scan. Without that filter the
+planner can also shorten a longer chain or reduce the number of crossing edges.
+Measure the effect on the complete workload, including other attention layers.

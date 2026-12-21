@@ -1,0 +1,322 @@
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
+"""Experimental single-state gather and neighbor exchange on a packed KDA mesh."""
+from __future__ import annotations
+
+from bisect import bisect_left, bisect_right
+from contextlib import nullcontext
+from dataclasses import dataclass
+from functools import lru_cache
+from typing import Any
+
+import torch
+import torch.distributed as dist
+from torch.autograd.function import once_differentiable
+
+from hyper_parallel.components.functional import kimi_delta_attention_ascendc as native
+from hyper_parallel.components.modules.attention.linear_attention_utils.cp_state_exchange import bind_cp_recompute_cache
+from hyper_parallel.components.modules.attention.linear_attention_utils.sequence_layout import (
+    PackedDocumentInfo, PackedSequenceInfo,
+)
+from .document_endpoints import _metadata, _pad, endpoint_cut, split_endpoints
+
+
+@lru_cache(maxsize=128, typed=True)
+def packed_state_route(documents: PackedDocumentInfo, length: int, group_size: int) -> str:
+    """Select one protocol from the global offsets, independently of the local rank.
+
+    Args:
+        documents: All sample boundaries in chronological state-mesh order.
+        length: Tokens per rank after sharding.
+        group_size: Number of consecutive ranks per host. Sparse gathers stay on one host.
+    """
+    if (not isinstance(length, int) or isinstance(length, bool) or length < 1
+            or not isinstance(group_size, int) or isinstance(group_size, bool) or group_size < 1):
+        raise ValueError("Use positive integer shard length and host size")
+    size, extra = divmod(documents.offsets[-1], length)
+    if extra or size % group_size:
+        raise ValueError("Packed routes require equal shards and complete contiguous host groups")
+    offsets = documents.offsets
+    depth = edges = transitions = 0
+    for left, right in zip(offsets, offsets[1:]):
+        hops = (right - 1) // length - left // length
+        depth = max(depth, hops)
+        edges += hops
+        transitions += hops * (hops - 1) // 2
+    if not edges:
+        return "local"
+    # The sparse protocol gathers one state row per rank and sends additional
+    # transition matrices only to their consumers. Bound the latter traffic.
+    on_host = size == group_size and size <= 8
+    if depth == 1:
+        return "sparse" if on_host and 2 * edges >= size else "neighbor"
+    if on_host and depth <= 3 and transitions <= size:
+        return "sparse"
+    return "neighbor" if depth == 2 else "direct_rd"
+
+
+@dataclass(frozen=True)
+class DocumentExchange:
+    """Experimental packed scan. Choose the same method and policy across the state group."""
+
+    method: str
+    policy: bool | str = "auto"
+
+    def __post_init__(self):
+        if self.method not in ("neighbor", "sparse", "wide"):
+            raise ValueError("Expected neighbor, sparse or wide KDA document exchange")
+        endpoint_cut(None, self.policy)
+
+    def relay(self, exchange: Any, forward: bool, reference: torch.Tensor) -> _Transaction:
+        """Allocate buffers owned by just this direction of one invocation.
+
+        Args:
+            exchange: Invocation-scoped group and document metadata.
+            forward: True when exchanging H, False when exchanging its adjoint.
+            reference: Tensor on the current device.
+        """
+        return _Transaction(exchange, forward, reference)
+
+
+@dataclass(frozen=True)
+class DocumentPath:
+    """Ordered producers for this entry and destinations for this local transition."""
+
+    sources: tuple[int, ...]
+    destinations: tuple[int, ...]
+    through: bool
+    active: bool
+
+
+@lru_cache(maxsize=128)
+def _has_edges(documents: PackedDocumentInfo, length: int) -> bool:
+    offsets = documents.offsets
+    return any(start // length != (end - 1) // length for start, end in zip(offsets, offsets[1:]))
+
+
+@lru_cache(maxsize=512)
+def _path(documents, length, rank, forward):
+    offsets = documents.offsets
+    start, end = rank * length, (rank + 1) * length
+    first = bisect_right(offsets, start) - 1
+    last = bisect_left(offsets, end) - 1
+    origin, stop = offsets[first] // length, (offsets[last + 1] - 1) // length
+    step = 1 if forward else -1
+    if not forward:
+        origin, stop = stop, origin
+    sources = tuple(range(origin, rank, step))
+    targets = tuple(range(rank + step, stop + step, step))
+    return DocumentPath(sources, targets, bool(sources and targets and first == last), _has_edges(documents, length))
+
+
+def document_path(info: PackedSequenceInfo, rank: int, size: int, forward: bool) -> DocumentPath:
+    """Determine which control and matrix transfers are needed on an ordered mesh.
+
+    Args:
+        info: Real document offsets after Ulysses exchange.
+        rank: Local sequence rank.
+        size: Number of equal physical shards.
+        forward: Scan direction, True for the token order.
+    """
+    if (not 0 <= rank < size or info.start != rank * info.length
+            or info.global_offsets[-1] != size * info.length):
+        raise ValueError("Packed KDA exchange requires equal contiguous shards in sequence order")
+    return _path(info.documents, info.length, rank, forward)
+
+
+def _apply(matrix, state, offset):
+    with torch.autocast(device_type=state.device.type, enabled=False):
+        return torch.matmul(matrix, state) + offset
+
+
+class _Transaction:
+    """Publish one S or G per rank. Only a through rank owns a real transition."""
+
+    def __init__(self, exchange, forward, reference):
+        self.path = document_path(exchange.info, exchange.rank, exchange.size, forward)
+        self.method = exchange.executor.method
+        self.ranks, self.group = exchange.ranks, exchange.group
+        self.heads = exchange.heads
+        self.spec = dict(device=reference.device, dtype=torch.float32)
+        self.shape = (1, self.heads, 128, 128)
+        self.pending, self.matrices = [], {}
+        self.packet = self.result = self.entry = self.matrix = None
+        self.handle = None
+
+    @staticmethod
+    def scope():
+        return nullcontext()
+
+    def _post(self, src):
+        tensor = torch.empty(self.shape, **self.spec)
+        self.pending.append(dist.irecv(tensor, src=self.ranks[src], group=self.group))
+        return tensor
+
+    def offer(self):
+        if self.method == "neighbor" and self.path.sources:
+            self.entry = self._post(self.path.sources[-1])
+
+    def _join(self):
+        for work in self.pending:
+            work.wait()
+        self.pending.clear()
+
+    def publish(self, state, matrix=None):
+        if not self.path.active:
+            return
+        if self.path.through != (matrix is not None):
+            raise ValueError("Exactly the non-reset interior ranks need an affine transition")
+        if self.method == "neighbor":
+            if self.path.destinations:
+                self.packet = state.float().contiguous()
+                if self.path.through:
+                    self._join()
+                    self.packet = _apply(matrix, self.entry, self.packet)
+                dst = self.ranks[self.path.destinations[0]]
+                self.pending.append(dist.isend(self.packet, dst=dst, group=self.group))
+            return
+        row = state.float().contiguous() if self.path.destinations else torch.zeros(self.shape, **self.spec)
+        if self.method == "wide":
+            row = torch.cat((row, matrix if matrix is not None else torch.zeros_like(row)), dim=0)
+        self.packet = row
+        self.result = row.new_empty((len(self.ranks) * row.shape[0], *row.shape[1:]))
+        self.handle = dist.all_gather_into_tensor(self.result, row, group=self.group, async_op=True)
+        if self.method == "sparse":
+            # All ranks enqueue the same collective first. Only consumers past the
+            # first incoming fragment need a matrix, in their actual scan order.
+            self.matrices = {src: self._post(src) for src in self.path.sources[1:]}
+            if self.path.through:
+                self.matrix = matrix.contiguous()
+                for dst in self.path.destinations:
+                    self.pending.append(dist.isend(self.matrix, dst=self.ranks[dst], group=self.group))
+
+    def consume(self):
+        if self.handle is not None:
+            self.handle.wait()
+        self._join()
+        if self.method == "neighbor" or not self.path.sources:
+            return self.entry
+        stride = self.packet.shape[0]
+        first = self.path.sources[0] * stride
+        # Saved entries must never retain the full gather buffer.
+        state = self.result[first:first + 1].clone()
+        for src in self.path.sources[1:]:
+            pos = src * stride
+            matrix = self.matrices[src] if stride == 1 else self.result[pos + 1:pos + 2]
+            state = _apply(matrix, state, self.result[pos:pos + 1])
+        return state
+
+
+def _zero_entry(ops, prepared, metadata, through):
+    def scan(value, initial):
+        return ops.chunk_fwd_h(
+            prepared.kg, prepared.w, value, gk=prepared.gk, initial_state=initial,
+            output_final_state=True, use_exp2=True, **metadata)
+
+    hidden, values, final = scan(prepared.u, None)
+    transition = None
+    if through:
+        identity = torch.eye(128, dtype=torch.float32, device=final.device).expand_as(final).contiguous()
+        transition = scan(torch.zeros_like(prepared.u), identity)[2]
+    return (hidden, values), final[-1:], transition
+
+
+class _Whole(torch.autograd.Function):
+    """Use a single Prepare on ranks without a usable interior cut."""
+
+    @staticmethod
+    def forward(ctx, exchange, scale, bound, *inputs):
+        ctx.exchange = exchange
+        info = exchange.info
+        meta = _metadata(info.local_offsets)
+        cache, replay = bind_cp_recompute_cache(exchange.reuse_cp_state_on_recompute)
+        signature = (exchange.cache_key, "kda:whole", exchange.executor, exchange.ranks, exchange.rank,
+                     info.global_offsets, info.start, info.end, inputs[0].shape,
+                     inputs[0].dtype, inputs[0].device, scale, bound)
+        local = transition = None
+        if replay:
+            entry, transition = cache.pop(signature)
+        else:
+            relay = exchange.executor.relay(exchange, True, inputs[0])
+            relay.offer()
+            if not relay.path.destinations:
+                relay.publish(None)
+        prepared = native.prepare_kda_native(inputs, scale, bound, meta)
+        if not replay:
+            if relay.path.destinations:
+                local, state, matrix = _zero_entry(native.load_kda_native_ops(), prepared, meta, relay.path.through)
+                relay.publish(state, matrix)
+                if matrix is not None:
+                    transition = matrix.transpose(-1, -2).contiguous()
+                if relay.path.sources:
+                    local = None
+            entry = relay.consume() if relay.path.sources else None
+            if cache is not None:
+                cache.save(signature, (entry, transition))
+        ctx.has_transition = transition is not None
+        output = native.finish_kda_native_forward(
+            ctx, inputs, prepared, _pad(entry, info.num_sequences, True), scale, bound, meta,
+            compress_entry=True, local_scan=local, transition=transition)
+        if not replay and not relay.path.sources:
+            relay.consume()
+        return output
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, dy):
+        relay = ctx.exchange.executor.relay(ctx.exchange, False, dy)
+        relay.offer()
+        if not relay.path.destinations:
+            relay.publish(None)
+        saved = ctx.saved_tensors
+        matrix = None
+        if ctx.has_transition:
+            saved, matrix = saved[:-1], saved[-1]
+        values = native.restore_kda_native_backward(ctx, saved)
+        grad, da, dv, dq = native.prepare_kda_native_backward(ctx, values, dy)
+        count = ctx.exchange.info.num_sequences
+        local = terminal = None
+        if relay.path.destinations:
+            zero = values[9].new_zeros((count, relay.heads, 128, 128))
+            dh, initial_grad, du = native.load_kda_native_ops().chunk_gated_delta_rule_bwd_dhu(
+                values[9], values[10], values[7], grad, dv, ctx.scale, 64, gK=values[4],
+                h0=zero, dht=None, use_exp2=True, **ctx.native_metadata)
+            relay.publish(initial_grad[:1], matrix)
+            if not relay.path.sources:
+                local = dh, du
+            del dh, du, initial_grad, zero
+        if relay.path.sources:
+            terminal = _pad(relay.consume(), count, False).to(grad.dtype)
+        result = native.finish_kda_native_backward(ctx, values, grad, da, dv, dq, terminal, local_scan=local)
+        if not relay.path.sources:
+            relay.consume()
+        return None, None, None, *result
+
+
+def document_scan(exchange: Any, scale: float, bound: float, inputs: tuple) -> torch.Tensor:
+    """Run an explicitly selected packed scan with a shared per-rank split decision.
+
+    Args:
+        exchange: Native state invocation with a DocumentExchange executor.
+        scale: Attention scale.
+        bound: Safe gate bound.
+        inputs: Token tensors followed by A_log and dt_bias.
+    """
+    if exchange.info is None or exchange.size < 2 or exchange.batch_size != 1 or len(exchange.head_ranges) != 1:
+        raise ValueError("Document exchange requires a packed single batch, one state packet and a CP mesh")
+    cut = endpoint_cut(exchange.info, exchange.executor.policy)
+    if cut is not None:
+        return split_endpoints(exchange, cut, scale, bound, inputs)
+    return _Whole.apply(exchange, scale, bound, *inputs)

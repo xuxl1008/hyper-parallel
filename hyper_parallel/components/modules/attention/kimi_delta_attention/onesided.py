@@ -65,7 +65,7 @@ class KDAOneSided(KDAStateRecursiveDoubling):
     protocol = "onesided_chain"
 
     def __init__(self, mesh: Any, transport: PacketTransport, heads: int, packets: int, *,
-                 summary_mode: str = "native") -> None:
+                 summary_mode: str = "native", document_endpoints: bool | str = False) -> None:
         """Bind a shared transport and validate equal-width head packets before training."""
         if not isinstance(packets, int) or isinstance(packets, bool) or not 1 <= packets <= 8 or heads % packets:
             raise ValueError("One-sided KDA requires 1 to 8 packets dividing the local head count")
@@ -76,6 +76,11 @@ class KDAOneSided(KDAStateRecursiveDoubling):
         self.transport = transport
         self.packets = packets
         self.heads = heads
+        if not isinstance(document_endpoints, bool) and document_endpoints not in ("auto", "chain", "three"):
+            raise ValueError("Expected a bool or auto, chain or three for document_endpoints")
+        if document_endpoints and summary_mode != "scan":
+            raise ValueError("document_endpoints requires one-sided scan summaries")
+        self.document_endpoints = document_endpoints
         self.summary_mode = summary_mode
         self.direct_endpoints = summary_mode == "scan"
 

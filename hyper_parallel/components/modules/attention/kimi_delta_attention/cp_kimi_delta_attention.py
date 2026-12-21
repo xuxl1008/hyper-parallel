@@ -55,6 +55,8 @@ from hyper_parallel.components.modules.attention.linear_attention_utils.sequence
 from hyper_parallel.core.dtensor.device_mesh import DeviceMesh
 from hyper_parallel.distributed.context_parallel.collectives import exchange_sequence_heads
 from hyper_parallel.distributed.module_binding import ParallelModuleSpec
+from .document_endpoints import endpoint_cut, split_endpoints
+from .document_exchange import DocumentExchange, document_scan, packed_state_route
 from .kimi_delta_attention import KimiDeltaAttentionModule
 from .cp_recursive_doubling import KDAStateRecursiveDoubling
 from .direct_rd import DirectTransport, KDAStateDirectRD
@@ -108,6 +110,7 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
         self.cp_context = None
         self.state_mesh = None
         self.state_cp = None
+        self._packed_host_size = None
         self.ulysses_mesh = None
         self.ulysses_rank = 0
         self.ulysses_size, self.state_size = 1, 1
@@ -150,6 +153,7 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
         if binding.cp_context is None:
             raise ValueError("KDA CP requires CPContext")
         self.cp_context = binding.cp_context
+        self._packed_host_size = None
         self.cp_rank, self.cp_size = self.cp_context.rank, self.cp_context.size
         degree = self._resolve_degree()
         self.ulysses_size, self.state_size = degree, self.cp_size // degree
@@ -171,7 +175,8 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
         if self.state_cp_method in ("recursive_doubling", "direct_rd") and self.state_cp is not None:
             self.state_cp.initialize_group()
 
-    def bind_onesided_p2p(self, transport: PacketTransport, *, summary_mode: str = "native") -> None:
+    def bind_onesided_p2p(self, transport: PacketTransport, *, summary_mode: str = "native",
+                          document_endpoints: bool | str = False) -> None:
         """Use one-sided remote writes on the bound P2P mesh before the first forward.
 
         Args:
@@ -179,18 +184,39 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
                 p2p_head_chunks controls the number of packets per send.
             summary_mode: Use native summaries or single-segment scans with a saved reverse map.
                 The experimental scan schedule changes rounding and requires batch one.
+            document_endpoints: Select a real local cut with True (midpoint), "auto" (conservative), "chain" (early),
+                or "three" (isolate both boundary fragments). False preserves the original scan.
         """
         if self.backend != "ascendc" or self.state_cp_method != "p2p" or self.state_mesh is None:
             raise ValueError("Bind an Ascend C P2P state group before selecting one-sided communication")
         if summary_mode == "scan" and self.local_state_mode != "single":
             raise ValueError("One-sided scan summaries require local_state_mode='single'")
         self.state_cp = KDAOneSided(self.state_mesh, transport, self.num_v_heads // self.ulysses_size,
-                                    self.p2p_head_chunks, summary_mode=summary_mode)
+                                    self.p2p_head_chunks, summary_mode=summary_mode,
+                                    document_endpoints=document_endpoints)
+
+    def bind_document_exchange(self, *, sparse_transitions: bool = True, policy: bool | str = "auto") -> None:
+        """Opt in to packed, one-packet Ascend C training on an ordered state mesh.
+
+        Args:
+            sparse_transitions: For AllGather, send M only to affected ranks via P2P.
+                False keeps a second fixed-width row. A P2P layer sends only actual neighbor states.
+            policy: False for one local scan, True for two halves, "auto" for a conservative split,
+                or "three" to separate the independent body.
+        """
+        if (self.backend != "ascendc" or self.state_mesh is None or self.local_state_mode != "single"
+                or self.p2p_head_chunks != 1 or self.state_cp_method not in ("p2p", "allgather")):
+            raise ValueError("Bind a single-packet Ascend C P2P or AllGather group before packed exchange")
+        if not isinstance(sparse_transitions, bool):
+            raise ValueError("sparse_transitions must be a bool")
+        method = "neighbor" if self.state_cp_method == "p2p" else ("sparse" if sparse_transitions else "wide")
+        self.state_cp = DocumentExchange(method, policy)
 
     def bind_direct_rd(self, transport: DirectTransport | None = None, *, early: bool = False,
                        shard_group: Any = None, document_routing: bool = False,
                        direct_endpoints: bool | str = False, summary_mode: str = "native",
-                       parallel_prefix: bool = False, prefix_stream: Any = None) -> None:
+                       parallel_prefix: bool = False, prefix_stream: Any = None,
+                       packed_host_size: int | None = None) -> None:
         """Attach optional direct RD resources after parallel binding and before training.
 
         Args:
@@ -198,6 +224,9 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
             early: Offer receive buffers before local compute. Requires a provider.
             shard_group: Contiguous block in the state group for dense or packed batch-one summaries.
             document_routing: Bypass summary sharding on packed calls without long cross-block dependencies.
+            packed_host_size: Opt in to per-window protocol selection for packed Ascend C training.
+                Pass the number of consecutive state ranks per host and enable document_routing.
+                Dense calls and long chains retain the configured Direct RD executor.
             direct_endpoints: True for isolated two-rank senders, "all_starts" for all state-only origins.
             summary_mode: The default "native" uses the existing summary kernels. The experimental "scan"
                 mode uses Ascend C recurrences for batch one, single-segment calls. It changes rounding
@@ -209,6 +238,16 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
         """
         if not isinstance(self.state_cp, KDAStateDirectRD):
             raise ValueError("Bind a direct_rd state mesh before binding its resources")
+        if packed_host_size is not None and (
+                not isinstance(packed_host_size, int) or isinstance(packed_host_size, bool)
+                or packed_host_size < 1 or self.state_size % packed_host_size or not document_routing
+                or self.backend != "ascendc" or self.local_state_mode != "single" or self.ulysses_size != 1
+                or self.p2p_head_chunks != 1 or transport is not None):
+            raise ValueError("Packed routing requires complete hosts, U=1, single-packet Ascend C and native RD routing")
+        if packed_host_size is not None and shard_group is not None:
+            width = len(dist.get_process_group_ranks(shard_group))
+            if not width or packed_host_size % width:
+                raise ValueError("Summary subgroups must fit within the indicated host boundaries")
         if summary_mode == "scan" and self.backend != "ascendc":
             raise ValueError("Scan summaries require backend='ascendc'")
         if (direct_endpoints or summary_mode != "native") and self.local_state_mode != "single":
@@ -217,6 +256,7 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
                                 document_routing=document_routing, direct_endpoints=direct_endpoints,
                                 heads=self.num_v_heads // self.ulysses_size, summary_mode=summary_mode,
                                 parallel_prefix=parallel_prefix, prefix_stream=prefix_stream)
+        self._packed_host_size = packed_host_size
 
     def _run_state_backend(self, operands: tuple, info: PackedSequenceInfo | None,
                            a_log: torch.Tensor, dt_bias: torch.Tensor) -> torch.Tensor:
@@ -224,10 +264,23 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
         if self.state_size == 1 and self.local_state_mode == "single":
             return self.run_local_core(operands, info, a_log, dt_bias)
         if self.backend == "ascendc":
+            executor = self.state_cp
+            if self._packed_host_size is not None and info is not None:
+                # Select per call. In-flight backward and checkpoint replay must retain
+                # the original executor even when a different window is already running.
+                length = operands[0].shape[1]
+                if (operands[0].shape[0] != 1 or info.length != length or info.start != self.cp_rank * length
+                        or info.global_offsets[-1] != self.state_size * length):
+                    raise ValueError("Expected one complete packed row sliced into equal chronological shards")
+                route = packed_state_route(info.documents, length, self._packed_host_size)
+                if route == "local":
+                    return self.run_local_core(operands, info, a_log, dt_bias)
+                if route != "direct_rd":
+                    executor = DocumentExchange(route)
             # FSDP may expose BF16 compute weights; native gates require FP32, as in the local core.
             return ascendc_state_kda(
                 *operands, a_log=a_log.float(), dt_bias=dt_bias.float(), lower_bound=self.lower_bound,
-                state_cp=self.state_cp, cp_mesh=self.state_mesh, sequence_info=info,
+                state_cp=executor, cp_mesh=self.state_mesh, sequence_info=info,
                 local_state_mode=self.local_state_mode, local_segments=self.local_segments,
                 cache_segment_boundary=self.cache_segment_boundary,
                 p2p_head_chunks=self.p2p_head_chunks,
@@ -1448,7 +1501,12 @@ def ascendc_state_kda(
     # own cross-rank chain. Parameters retain their original head dimensions.
     inputs = tuple(tensor.reshape(1, batch * tokens, *tensor.shape[2:]).contiguous()
                    for tensor in (query, key, value, gate, beta))
-    output = _AscendCKDAState.apply(
-        *inputs, a_log.reshape(-1).clone(),
-        dt_bias.reshape(-1, query.shape[-1]).clone(), scale, lower_bound, metadata, exchange)
+    inputs += (a_log.reshape(-1).clone(), dt_bias.reshape(-1, query.shape[-1]).clone())
+    if isinstance(state_cp, DocumentExchange):
+        return document_scan(exchange, scale, lower_bound, inputs)
+    if isinstance(state_cp, KDAOneSided) and state_cp.document_endpoints:
+        cut = endpoint_cut(sequence_info, state_cp.document_endpoints)
+        if cut is not None:
+            return split_endpoints(exchange, cut, scale, lower_bound, inputs)
+    output = _AscendCKDAState.apply(*inputs, scale, lower_bound, metadata, exchange)
     return output.reshape_as(value)

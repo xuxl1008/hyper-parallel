@@ -82,3 +82,54 @@ When the incoming and outgoing documents differ, the chain posts its receive cre
 all independent packets, and then waits for the incoming fragment. A continuous document
 still follows neighbor order. The example CCU bridge supports two to eight ranks on one UB
 fabric. Use the HCCL Direct RD path above for the multi-host experiment.
+
+## Experimental packed Ascend C scheduling
+
+Use a complete CPU row of independent documents and equal chronological CP shards. Prepare
+shifted labels and mask all cross-document targets first. Apply one deterministic order to
+all token-aligned data before slicing the row. Retain the order to undo the permutation
+for per-document evaluation. Avoid this transformation for continuations across windows,
+padding documents or tasks that depend on the original sample order.
+
+```python
+from examples.torch.kda_cp.document_packing import plan_document_order
+from examples.torch.kda_cp.packing import reorder_packed_window
+
+lengths = batch["cu_seq_lens"].flatten().diff().tolist()
+order = plan_document_order(lengths, tokens_per_rank=8192, ranks_per_host=8)
+batch = reorder_packed_window(batch, order)
+```
+
+After binding an Ascend C layer with `state_cp_method="direct_rd"`, Ulysses degree one,
+one packet and `local_state_mode="single"`, opt in once before training.
+
+```python
+layer.bind_direct_rd(document_routing=True, packed_host_size=8, shard_group=local_group)
+```
+
+Use the actual count of contiguous **state ranks** per host in both calls. Supply an
+existing ordered intra-host subgroup or omit `shard_group` for flat RD. Use the same
+global offsets on every rank. All ranks choose the same protocol per window. Local
+documents bypass state communication. Short chains can use neighbor exchange or a
+single-host state gather with sparse transitions. Longer chains retain Direct RD.
+Dense calls retain the configured RD path. Reordering and automatic routing can be
+enabled independently. Measure planning cost in the loader, maximum rank time, peak
+memory and reordered output and gradient accuracy on the target data.
+
+### Explicit protocols and endpoint scheduling
+
+For a fixed packed run, bind a one-packet `"p2p"` or `"allgather"` layer and call
+`layer.bind_document_exchange(policy="auto")`. The former uses matched neighbor
+receives and sends. The latter gathers one state per rank and sends a transition
+matrix only to consumers past an interior rank. The fixed mode requires batch
+one with global packed offsets on every call. For an existing one-sided transport,
+use `layer.bind_onesided_p2p(transport, summary_mode="scan", document_endpoints="auto")`
+instead. Use the same mode and packet count on every rank.
+
+For example, a shard that ends document A and starts B can post the receive for A,
+evaluate the B suffix from zero, publish its last state, then consume A's entry.
+Backward publishes the gradient of A's entry first. A shard entirely inside one
+document must propagate the incoming state. The automatic cut policy can keep the
+whole scan when extra launches are costly. Set the endpoint policy to `False` to
+disable cuts, or `"three"` to isolate both boundary documents when possible.
+This changes operation order and can change floating-point rounding.

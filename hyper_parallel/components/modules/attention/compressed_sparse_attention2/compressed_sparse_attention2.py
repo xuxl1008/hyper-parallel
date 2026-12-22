@@ -197,12 +197,13 @@ class CSA2DocumentInputs:
 
 @dataclass
 class CSA2AttentionInputs:
-    """Ready operands at the shared attention consumer boundary."""
+    """Main attention arguments with an optional in-flight raw CP halo."""
 
     query: torch.Tensor
-    key_value: torch.Tensor
+    key_value: torch.Tensor | None
     indexer_output: Any = None
     raw_key_offset: int = 0
+    pending_raw: Any = None
 
 
 def _build_parameters(config: Any, layer_idx: int) -> nn.Module:
@@ -686,21 +687,25 @@ class CompressedSparseAttention2Module(nn.Module):
         prepared = self.prepare_attention_inputs(hidden_states, position_embeddings, shared, document)
         inputs = self.exchange_attention(prepared, shared)
         del prepared
-        compressed, selected, main_offset = None, None, 0
-        if self.compress_ratio:
-            compressed = shared.require_compressed_kv(self.kv_source_layer_idx, self.layer_idx)
-            selected = shared.require_topk_indices(self.index_source_layer_idx, self.layer_idx)
-            main_offset = shared.compressed_kv_offsets.get(self.kv_source_layer_idx, 0)
-        if isinstance(compressed, CSA2CacheTensor):
-            # Share this layer's decode; the KL teacher detaches its view.
-            compressed = CSA2CacheQuantizer.dequantize(compressed)
-        query = self._apply_indexer_loss(inputs.indexer_output, inputs.query, compressed,
-                                        document.query_segments, main_offset)
+        try:
+            compressed, selected, main_offset = None, None, 0
+            if self.compress_ratio:
+                compressed = shared.require_compressed_kv(self.kv_source_layer_idx, self.layer_idx)
+                selected = shared.require_topk_indices(self.index_source_layer_idx, self.layer_idx)
+                main_offset = shared.compressed_kv_offsets.get(self.kv_source_layer_idx, 0)
+            if isinstance(compressed, CSA2CacheTensor):
+                # Share this layer's decode; the KL teacher detaches its view.
+                compressed = CSA2CacheQuantizer.dequantize(compressed)
+            query = self._apply_indexer_loss(inputs.indexer_output, inputs.query, compressed,
+                                            document.query_segments, main_offset)
+        finally:
+            # Checkpoint early stop can unwind the owner loss before sparse attention runs.
+            raw = inputs.key_value if inputs.key_value is not None else inputs.pending_raw.wait_raw()
         output = self._run_sparse_attention(
-            query, inputs.key_value, compressed, selected, document.query_offset, document.global_length,
+            query, raw, compressed, selected, document.query_offset, document.global_length,
             document.segment_starts, document.query_segments, inputs.raw_key_offset, main_offset,
             document.global_key_length,
         )
-        del inputs
+        del inputs, raw
         cos, sin = position_embeddings["compress" if self.compress_ratio else "main"]
         return self._project_output(output, cos, sin, batch, length), None

@@ -111,6 +111,15 @@ class _PendingAttention:
     main_offset: int
     raw_trim: int | None = None
 
+    def wait_raw(self) -> torch.Tensor:
+        """Join the SWA halo and preserve graph packing's fixed communication width."""
+        raw = self.raw_handle.wait()
+        if self.raw_trim is not None:
+            if isinstance(raw, CSA2CacheTensor):
+                raw = CSA2CacheQuantizer.dequantize(raw)
+            raw = raw[:, :, self.raw_trim:]
+        return raw
+
 
 class _CPIndexer(CSA2Indexer):
     """Schedule shared keys and no-grad qr/TopK while Indexer weights remain resident."""
@@ -538,6 +547,11 @@ class CPCompressedSparseAttention2(_TPCompressedSparseAttention2):
             work.launch_main_bank = None
         work.query = self._expand_query(work.query_residual, work.cos, work.sin)
 
+    def _raw_trim(self, document, route, graph_packing, device):
+        if graph_packing and self.cp_context.rank and _native_sparse_attention(device):
+            return document.packed.raw_halo_trim(route.global_start)
+        return None
+
     def prepare_attention_inputs(self, hidden_states: torch.Tensor, embeddings: dict,
                                  shared_state: SharedCompressedAttentionState,
                                  document: CSA2DocumentInputs) -> _PendingAttention:
@@ -548,29 +562,33 @@ class CPCompressedSparseAttention2(_TPCompressedSparseAttention2):
         cos, sin = embeddings["compress" if self.compress_ratio else "main"]
         raw = self._project_raw_kv(hidden_states, cos, sin)
         raw_handle = self.exchange_raw(raw, 2, raw_route)
-        if self.is_index_source:
-            qr = self.q_a_norm(self.q_a_proj(hidden_states))
-            query = None
-        else:
-            qr, query = self._project_query(hidden_states, cos, sin)
-        latent, compressed = self.compress_key_value(hidden_states, embeddings, plan, key_positions)
-        if compressed is not None:
-            compressed = self._apply_main_kv_qat(compressed)
-        launch_main = (None if compressed is None
-                       else partial(self._launch_compressed_bank, compressed, main_route, plan))
-        work = _MainAttentionWork(qr, cos, sin, launch_main) if self.is_index_source else None
-        compressed_handle = launch_main() if work is None and launch_main is not None else None
-        indexed = self._run_indexer(
-            hidden_states, qr, latent, embeddings, shared_state, document, lengths,
-            block_plan=plan, key_position_embeddings=key_positions,
-            prepare_attention=partial(self.prepare_attention, work) if work is not None else None,
-        )
-        if work is not None:
-            query, compressed_handle = work.query, work.compressed_handle
-        trim = (document.packed.raw_halo_trim(raw_route.global_start)
-                if graph_packing and self.cp_context.rank and _native_sparse_attention(hidden_states.device) else None)
-        return _PendingAttention(query, raw_handle, compressed_handle, indexed, raw_route.global_start,
-                                  0 if main_route is None else main_route.global_start, trim)
+        try:
+            if self.is_index_source:
+                qr = self.q_a_norm(self.q_a_proj(hidden_states))
+                query = None
+            else:
+                qr, query = self._project_query(hidden_states, cos, sin)
+            latent, compressed = self.compress_key_value(hidden_states, embeddings, plan, key_positions)
+            if compressed is not None:
+                compressed = self._apply_main_kv_qat(compressed)
+            launch_main = (None if compressed is None
+                           else partial(self._launch_compressed_bank, compressed, main_route, plan))
+            work = _MainAttentionWork(qr, cos, sin, launch_main) if self.is_index_source else None
+            compressed_handle = launch_main() if work is None and launch_main is not None else None
+            indexed = self._run_indexer(
+                hidden_states, qr, latent, embeddings, shared_state, document, lengths,
+                block_plan=plan, key_position_embeddings=key_positions,
+                prepare_attention=partial(self.prepare_attention, work) if work is not None else None,
+            )
+            if work is not None:
+                query, compressed_handle = work.query, work.compressed_handle
+            trim = self._raw_trim(document, raw_route, graph_packing, hidden_states.device)
+            return _PendingAttention(query, raw_handle, compressed_handle, indexed, raw_route.global_start,
+                                      0 if main_route is None else main_route.global_start, trim)
+        except BaseException:
+            # A non-reentrant checkpoint may stop before returning the pending inputs.
+            raw_handle.wait()
+            raise
 
     def _attention_routes(self, document: CSA2DocumentInputs, length: int) -> tuple:
         """Reuse a prepared batch or build the same raw/main routes on demand."""
@@ -588,16 +606,16 @@ class CPCompressedSparseAttention2(_TPCompressedSparseAttention2):
 
     def exchange_attention(self, prepared: _PendingAttention,
                            shared_state: SharedCompressedAttentionState) -> CSA2AttentionInputs:
-        """Resolve banks only when the owner teacher and sparse attention can consume them."""
-        raw = prepared.raw_handle.wait()
-        if prepared.compressed_handle is not None:
-            compressed = prepared.compressed_handle.wait()
-            self._publish_compressed_kv(shared_state, compressed, prepared.main_offset)
+        """Publish the compressed bank while SWA remains in flight through the owner loss."""
+        try:
+            if prepared.compressed_handle is not None:
+                compressed = prepared.compressed_handle.wait()
+                self._publish_compressed_kv(shared_state, compressed, prepared.main_offset)
+        except BaseException:
+            prepared.raw_handle.wait()
+            raise
         offset = prepared.raw_offset
         if prepared.raw_trim is not None:
-            # Keep the collective fixed, but match eager's compact BF16 reduction width.
-            if isinstance(raw, CSA2CacheTensor):
-                raw = CSA2CacheQuantizer.dequantize(raw)
-            raw = raw[:, :, prepared.raw_trim:]
             offset = offset + prepared.raw_trim
-        return CSA2AttentionInputs(prepared.query, raw, prepared.indexer_output, offset)
+        return CSA2AttentionInputs(prepared.query, None, prepared.indexer_output, offset,
+                                   pending_raw=prepared)

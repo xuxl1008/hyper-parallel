@@ -48,7 +48,7 @@ from hyper_parallel.components.modules.attention.compressed_sparse_attention2.co
     CompressedSparseAttention2Module, SharedCompressedAttentionState, _apply_v41_rope,
 )
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2.cp_compressed_sparse_attention2 import (
-    CPCompressedSparseAttention2, _CPIndexer,
+    CPCompressedSparseAttention2, _CPIndexer, _launch_shared_bank,
 )
 from hyper_parallel.components.quantization.config import LowPrecisionConfig
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2.indexer import (
@@ -347,9 +347,64 @@ def _assert_recompute_matches_plain(builder, *, use_cp: bool) -> None:
     # recompute: the phase guards keep the publishes from running twice.
     assert plain_writes and all(value == 1 for value in plain_writes.values())
     if use_cp:
-        # The CP gather is pure, so the recompute issues it again with the same shapes.
-        assert len(recomputed_gathers.calls) == 2 * len(plain_gathers.calls)
-        assert recomputed_gathers.calls[: len(plain_gathers.calls)] == plain_gathers.calls
+        # Raw KV is private to this layer. Only it needs another gather during replay.
+        expected = plain_gathers.calls + plain_gathers.calls[:1]
+        assert recomputed_gathers.calls == expected, f"observed={recomputed_gathers.calls}, expected={expected}"
+        for (name, parameter), (ref_name, reference) in zip(
+                recomputed_layer.named_parameters(), plain_layer.named_parameters(), strict=True):
+            assert name == ref_name, f"observed={name}, expected={ref_name}"
+            torch.testing.assert_close(parameter.grad, reference.grad, rtol=0, atol=0)
+
+
+def test_shared_bank_exclusions_keep_owner_gradients_across_microbatches() -> None:
+    """Save the two waits separately, replay projections and preserve repeated-row gradients."""
+    events = []
+    rows = torch.tensor([2, 1, 1])
+
+    class Receipt:
+        """Represent selection-only storage and a narrower differentiable owner view."""
+
+        def __init__(self, value):
+            self.value = value
+
+        def wait_with_gradient(self):
+            events.append("index-wait")
+            return self.value.detach(), self.value[:2]
+
+        def wait(self):
+            events.append("main-wait")
+            return self.value
+
+    def launch(value, name):
+        events.append(name)
+        return Receipt(value.index_select(0, rows))
+
+    def run(value):
+        events.append("project")
+        index = _launch_shared_bank(launch, value.sin(), "index")
+        main = _launch_shared_bank(launch, value.cos(), "main")
+        selection, owner = index.wait_with_gradient()
+        assert not selection.requires_grad
+        return main.wait().square().sum() + owner.square().sum()
+
+    previous = DefaultDeviceType.get_device_type()
+    DefaultDeviceType.set_device_type("cpu")
+    try:
+        wrapped = checkpoint_wrapper(run)
+        values = [torch.linspace(-1., 1., 3).add(offset).requires_grad_() for offset in (0., 0.5)]
+        outputs = [wrapped(value) for value in values]
+        for output in reversed(outputs):
+            output.backward()
+    finally:
+        DefaultDeviceType.set_device_type(previous)
+    expected = ["project", "index", "main", "index-wait", "main-wait"] * 2 + ["project"] * 2
+    assert events == expected, f"observed={events}, expected={expected}"
+    for value, output in zip(values, outputs, strict=True):
+        reference = value.detach().requires_grad_()
+        loss = reference.cos()[rows].square().sum() + reference.sin()[rows[:2]].square().sum()
+        loss.backward()
+        torch.testing.assert_close(output, loss)
+        torch.testing.assert_close(value.grad, reference.grad)
 
 
 def test_checkpointed_kv_source_matches_plain_and_writes_state_once():

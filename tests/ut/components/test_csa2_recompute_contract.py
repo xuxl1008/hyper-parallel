@@ -33,6 +33,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
+import pytest
 import torch
 from torch import nn
 from torch.utils.checkpoint import DefaultDeviceType
@@ -355,6 +356,54 @@ def test_checkpointed_kv_source_matches_plain_and_writes_state_once():
     """A recomputed KV source reproduces the plain result and writes state once."""
     for use_cp in (False, True):
         _assert_recompute_matches_plain(_kv_source_layer, use_cp=use_cp)
+
+
+@pytest.mark.parametrize("builder", (_kv_source_layer, _index_source_layer))
+def test_cp_waits_for_raw_only_after_owner_loss(builder) -> None:
+    """The owner loss can run with a pending SWA halo, including when Main KV is shared."""
+    state = _CountingState()
+    layer, inputs, gathers = builder(True, state)
+    events = []
+    launch = gathers.launch
+    apply_loss = layer._apply_indexer_loss
+    attend = layer._run_sparse_attention
+
+    def record_launch(tensor, dim):
+        handle = launch(tensor, dim)
+
+        def wait():
+            events.append("raw" if dim == 2 else "main")
+            return handle.wait()
+
+        return SimpleNamespace(wait=wait)
+
+    def loss(*args):
+        events.append("loss")
+        return apply_loss(*args)
+
+    def attention(*args):
+        events.append("smla")
+        return attend(*args)
+
+    with mock.patch.object(gathers, "launch", record_launch), \
+            mock.patch.object(layer, "_apply_indexer_loss", loss), \
+            mock.patch.object(layer, "_run_sparse_attention", attention):
+        _run(layer, state, gathers, inputs)
+    expected = (["main"] if layer.is_kv_source else []) + ["loss", "raw", "smla"]
+    assert events == expected, f"expected={expected}, observed={events}"
+
+
+@pytest.mark.parametrize("failing_step", ("_run_indexer", "_publish_compressed_kv", "_apply_indexer_loss"))
+def test_cp_drains_raw_if_main_or_owner_loss_fails(failing_step) -> None:
+    """A partial forward must consume its outstanding raw work exactly once."""
+    state = _CountingState()
+    layer, inputs, gathers = _kv_source_layer(True, state)
+    handle = mock.Mock()
+    with mock.patch.object(layer, "exchange_raw", return_value=handle), \
+            mock.patch.object(layer, failing_step, side_effect=RuntimeError(failing_step)):
+        with pytest.raises(RuntimeError, match=failing_step):
+            _run(layer, state, gathers, inputs)
+    handle.wait.assert_called_once_with()
 
 
 def test_checkpointed_packed_kv_source_matches_plain_without_cp():

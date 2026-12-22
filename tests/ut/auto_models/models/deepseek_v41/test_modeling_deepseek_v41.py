@@ -135,6 +135,34 @@ class TestV41SharedExpert(unittest.TestCase):
         for parameter, target in zip(module.parameters(), reference.parameters()):
             torch.testing.assert_close(parameter.grad, target.grad)
 
+    def test_router_aux_does_not_seed_padding_attention_gradients(self) -> None:
+        """The routed FFN must not seed gradients on an isolated all-zero padding document."""
+        torch.manual_seed(237)
+        config = _config()
+        config.pad_token_id = 2
+        config.router_aux_loss_coef = config.moe_aux_loss_coeff = 0.0001
+        config.hc_mult = 4
+        config.hc_sinkhorn_iters = 20
+        with patch("hyper_parallel.models.deepseek_v41.modeling_deepseek_v41.Path.open",
+                   mock_open(read_data='{"layer_ids": []}')):
+            model = DeepseekV41Model(config)
+        ids = torch.tensor([[1, 4, 8, 9, 11, 2, 2, 2]])
+        packed = SharedCompressedPackedSequence(torch.tensor([0, 5, 8], dtype=torch.int32), 0, 8, 8)
+        gradients = []
+
+        def capture(_module, _args, output):
+            output[0].register_hook(gradients.append)
+
+        handle = model.layers[0].self_attn.register_forward_hook(capture)
+        try:
+            output = model(input_ids=ids, packed_seq_params=packed, router_token_mask=ids != 2)
+            output.last_hidden_state[:, :5].square().sum().backward()
+        finally:
+            handle.remove()
+        self.assertEqual(len(gradients), 1)
+        self.assertGreater(gradients[0][:, :5].count_nonzero().item(), 0)
+        self.assertEqual(gradients[0][:, 5:].count_nonzero().item(), 0)
+
     def test_shifted_mhc_preserves_dspark_targets_and_backbone_gradients(self) -> None:
         """The deferred FFN residual must reach the detached drafter targets and backbone gradients."""
         torch.manual_seed(94)

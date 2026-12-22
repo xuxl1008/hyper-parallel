@@ -238,6 +238,25 @@ class TestV41SharedExpert(unittest.TestCase):
         states = torch.randn(2, 16)
         torch.testing.assert_close(shared(states), _native_shared_oracle(reference, states), rtol=0, atol=0)
 
+    def test_decoder_uses_build_options_for_replicated_indexer(self) -> None:
+        """Forward the recipe selector to every direct CSA2 member, including Reindex."""
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                config = _config()
+                config.num_hidden_layers = 2
+                config.layer_types = ["sliding_attention"] * 2
+                config.mlp_layer_types = ["moe"] * 2
+                config.v41_compress_ratios = [2, 2]
+                config.v41_kv_source_layer_ids = [0]
+                config.v41_index_source_layer_ids = [0, 1]
+                options = DeepseekV41BuildOptions(replicate_indexer=True) if enabled else DeepseekV41BuildOptions()
+                with patch("hyper_parallel.models.deepseek_v41.modeling_deepseek_v41.Path.open",
+                           mock_open(read_data='{"layer_ids": []}')):
+                    model = DeepseekV41Model(config, options=options)
+                self.assertEqual(len(model.layers), 2)
+                for layer in model.layers:
+                    self.assertIs(layer.self_attn.replicate_indexer, enabled)
+
     def test_model_constructor_binds_text_and_multimodal_shared_experts(self) -> None:
         """The real backbone installs the math before any EP recipe runs."""
         for vision_enabled in (False, True):

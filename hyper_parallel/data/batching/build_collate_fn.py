@@ -125,6 +125,7 @@ def _collate_packed_samples(
         alignment_size: int,
         pad_to_length: int | None,
         max_seq_len: int | None,
+        emit_token_valid_mask: bool = False,
 ) -> dict[str, Any]:
     """Pad packed samples into [B, T] token tensors and collate their metadata.
 
@@ -134,6 +135,7 @@ def _collate_packed_samples(
         alignment_size: Required TP * CP sequence-length alignment.
         pad_to_length: Fixed sequence length, or None to align the longest sample.
         max_seq_len: Upper bound on the padded sequence length.
+        emit_token_valid_mask: Distinguish physical padding from ignored CE labels.
 
     Returns:
         Padded token tensors with combined document boundaries and media fields.
@@ -163,6 +165,12 @@ def _collate_packed_samples(
 
     # Token fields become [B, T]; media retain their modality-specific leading dimension.
     batch = {}
+    if emit_token_valid_mask:
+        packed_samples = [
+            row if "token_valid_mask" in row else
+            {**row, "token_valid_mask": torch.ones_like(row["input_ids"], dtype=torch.bool)}
+            for row in packed_samples
+        ]
     fields = set().union(*(sample.keys() for sample in packed_samples)) - {"cu_seq_lens", "packing_length"}
     image_fields = {"image_patch_lengths", "image_vit_grid_hw", "image_llm_grid_hw", "image_token_starts"}
 
@@ -202,6 +210,7 @@ class TextPackingCollator:
 
     # Native sampler balancing assigns one row per selected sample.
     independent_rows: bool = False
+    emit_token_valid_mask: bool = False
 
     def __post_init__(self) -> None:
         """Validate fixed padding before any samples are read."""
@@ -212,7 +221,7 @@ class TextPackingCollator:
         """Keep legacy single-row packing when the fixed group fits in one row."""
         row_limit = self.pad_to_length or self.max_seq_len
         if row_limit is not None and sum(len(sample["input_ids"]) for sample in model_samples) > row_limit:
-            return _collate_packed_samples(model_samples, self.alignment_size, self.pad_to_length, self.max_seq_len)
+            return self._collate_rows(model_samples)
         return self(model_samples)
 
     def __call__(self, model_samples: Sequence[Mapping[str, Any]]) -> Mapping[str, Any]:
@@ -236,10 +245,13 @@ class TextPackingCollator:
         if not self.independent_rows and not any("cu_seq_lens" in sample for sample in model_samples):
             model_samples = [SamplePacker().pack_selected_samples(model_samples)]
 
-        padded_batch = _collate_packed_samples(
-            model_samples, self.alignment_size, self.pad_to_length, self.max_seq_len,
+        return self._collate_rows(model_samples)
+
+    def _collate_rows(self, rows: Sequence[Mapping[str, Any]]) -> Mapping[str, Any]:
+        """Mark only physical padding, including each independent row's alignment tail."""
+        return _collate_packed_samples(
+            rows, self.alignment_size, self.pad_to_length, self.max_seq_len, self.emit_token_valid_mask,
         )
-        return padded_batch
 
 
 @dataclass
@@ -249,6 +261,7 @@ class OmniCollator:
     alignment_size: int = 1
     pad_to_length: int | None = None
     max_seq_len: int | None = None
+    emit_token_valid_mask: bool = False
 
     def __post_init__(self) -> None:
         """Validate fixed padding before any samples are read."""
@@ -267,7 +280,7 @@ class OmniCollator:
             raise ValueError("model_samples must contain at least one Omni sample")
 
         aligned_batch = _collate_packed_samples(
-            model_samples, self.alignment_size, self.pad_to_length, self.max_seq_len,
+            model_samples, self.alignment_size, self.pad_to_length, self.max_seq_len, self.emit_token_valid_mask,
         )
 
         if logger.isEnabledFor(logging.DEBUG) and aligned_batch["input_ids"].device.type == "cpu":
@@ -413,6 +426,7 @@ def build_omni_collate_fn(
         mesh_context: Any | None = None,
         pad_to_length: bool = True,
         max_seq_len: int | None = None,
+        emit_token_valid_mask: bool = False,
 ) -> OmniCollator:
     """Build Omni collation with optional fixed padding after packing.
 
@@ -421,6 +435,7 @@ def build_omni_collate_fn(
         pad_to_length: True pads every row to max_seq_len; False pads to the
             aligned maximum actual row length. Defaults to True.
         max_seq_len: Maximum packed row length supplied by the Trainer.
+        emit_token_valid_mask: Distinguish physical padding from ignored CE labels.
 
     Returns:
         A collator that pads token lengths and preserves modality metadata.
@@ -431,6 +446,7 @@ def build_omni_collate_fn(
     """
     alignment_size = _get_token_alignment_size(mesh_context)
     collate_fn = OmniCollator(alignment_size=alignment_size, max_seq_len=max_seq_len,
+                              emit_token_valid_mask=emit_token_valid_mask,
                               pad_to_length=_get_pad_length(pad_to_length, max_seq_len))
 
     return collate_fn
@@ -440,6 +456,7 @@ def build_online_text_collate_fn(
         mesh_context: Any | None = None,
         pad_to_length: bool = True,
         max_seq_len: int | None = None,
+        emit_token_valid_mask: bool = False,
 ) -> TextPackingCollator:
     """Build Online text collation shared by fixed N and dynamic K batching.
 
@@ -452,6 +469,7 @@ def build_online_text_collate_fn(
         pad_to_length: True pads every row to max_seq_len; False pads to the
             aligned maximum actual row length. Defaults to True.
         max_seq_len: Maximum packed row length supplied by the Trainer.
+        emit_token_valid_mask: Mark input tokens before padding, independently of CE labels.
 
     Returns:
         A collator producing one forward-backward batch.
@@ -462,6 +480,7 @@ def build_online_text_collate_fn(
     """
     alignment_size = _get_token_alignment_size(mesh_context)
     collate_fn = TextPackingCollator(alignment_size=alignment_size, max_seq_len=max_seq_len,
+                                    emit_token_valid_mask=emit_token_valid_mask,
                                     pad_to_length=_get_pad_length(pad_to_length, max_seq_len))
 
     return collate_fn

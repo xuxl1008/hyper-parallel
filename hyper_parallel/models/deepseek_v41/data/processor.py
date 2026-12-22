@@ -748,6 +748,16 @@ class DeepseekV41Runtime(RuntimeInputAdapter):
         return inputs
 
     @staticmethod
+    def _image_start(context, cp_start, local_sequence_length):
+        """Locate the local image interval after independent CP and sequence-parallel splits."""
+        if not context.options.get("sequence_parallel", False):
+            return cp_start
+        tp_size = context.parallel_sizes.get("tp", 1)
+        if local_sequence_length % tp_size:
+            raise ValueError("CP-local image sequence must divide evenly across sequence-parallel TP ranks")
+        return cp_start + context.parallel_ranks.get("tp", 0) * (local_sequence_length // tp_size)
+
+    @staticmethod
     def _auxiliary_masks(batch, local_input_shape):
         """Share the physical mask across both auxiliary losses independently of CE supervision."""
         if "token_valid_mask" not in batch:
@@ -811,16 +821,7 @@ class DeepseekV41Runtime(RuntimeInputAdapter):
                 position_ids = position_ids.remainder(global_length // logical_batch_size)
             runtime_inputs["position_ids"] = position_ids
         if self.include_image_sequence_start:
-            tp_size = context.parallel_sizes.get("tp", 1)
-            if context.options.get("sequence_parallel", False):
-                if local_sequence_length % tp_size:
-                    raise ValueError("CP-local image sequence must divide evenly across sequence-parallel TP ranks")
-                tp_rank = context.parallel_ranks.get("tp", 0)
-                runtime_inputs["image_sequence_start"] = (
-                    cp_start + tp_rank * (local_sequence_length // tp_size)
-                )
-            else:
-                runtime_inputs["image_sequence_start"] = cp_start
+            runtime_inputs["image_sequence_start"] = self._image_start(context, cp_start, local_sequence_length)
         # Sharded decoder intervals and routed features acquire their local
         # coordinates at the merge boundary. MPipe still consumes the raw fields.
         sequence_sharded = context.options.get("sequence_parallel", False) and context.parallel_sizes.get("tp", 1) > 1

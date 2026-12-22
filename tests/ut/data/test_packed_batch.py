@@ -99,6 +99,7 @@ class TestPackedBatchFlattening(unittest.TestCase):
                         self.assertNotIn("logical_batch_size", model)
                         torch.testing.assert_close(
                             model["kl_token_valid_mask"], batch["token_valid_mask"].reshape(1, -1)[:, interval])
+                        self.assertIs(model["kl_token_valid_mask"], model["router_token_mask"])
                         torch.testing.assert_close(
                             model["input_ids"], batch["input_ids"].reshape(1, -1)[:, interval])
                         torch.testing.assert_close(

@@ -206,6 +206,7 @@ class CSA2AttentionInputs:
     key_value: torch.Tensor
     indexer_output: Any = None
     raw_key_offset: int = 0
+    pending_main: tuple | None = None
 
 
 def _build_parameters(config: Any, layer_idx: int) -> nn.Module:
@@ -304,6 +305,7 @@ class CompressedSparseAttention2Module(nn.Module):
         self.scaling = module.scaling
         self.replicate_indexer = replicate_indexer
         self._training_kl = None
+        self._overlap_banks = "none"
         self.indexer_gradient_divisor = 1
         # Children are adopted by identity; preserve their individual training modes.
         self.training = module.training
@@ -528,6 +530,7 @@ class CompressedSparseAttention2Module(nn.Module):
             block_plan: Any = None,
             key_position_embeddings: tuple | None = None,
             prepare_attention: Callable[[], None] | None = None,
+            bank_overlap: Any = None,
     ) -> Any | None:
         """Run the indexer on index-source layers and publish its forward outputs."""
         if not self.is_index_source:
@@ -544,6 +547,9 @@ class CompressedSparseAttention2Module(nn.Module):
             )
             if self.indexer.uses_candidates else None
         )
+        runtime = self.indexer_runtime_options(document, shared_state)
+        if bank_overlap is not None:
+            runtime["bank_overlap"] = bank_overlap
         indexer_output = self.indexer(
             hidden_states,
             query_residual,
@@ -560,7 +566,7 @@ class CompressedSparseAttention2Module(nn.Module):
             key_position_embeddings=key_position_embeddings,
             document_lengths=document_lengths,
             causal_upper=document.causal_upper,
-            **self.indexer_runtime_options(document, shared_state),
+            **runtime,
         )
         if self.indexer.owns_key:
             shared_state.publish_index_key(
@@ -606,10 +612,13 @@ class CompressedSparseAttention2Module(nn.Module):
         return None
 
     def configure_kl_training(self, *, cache_teacher: bool = True, defer_grad: bool = False,
-                              metric: Callable | None = None) -> None:
+                              metric: Callable | None = None, overlap: str = "none") -> None:
         """Optionally defer CANN KLGrad and deliver the real local KL to a backward callback."""
         if metric is not None and not defer_grad:
             raise ValueError("A backward KL metric requires defer_grad=True")
+        if overlap not in ("none", "main", "both"):
+            raise ValueError("CSA2 overlap must be none, main or both")
+        self._overlap_banks = overlap
         self._training_kl = None
         if cache_teacher or defer_grad:
             self._training_kl = partial(
@@ -735,9 +744,12 @@ class CompressedSparseAttention2Module(nn.Module):
         del prepared
         compressed, selected, main_offset = None, None, 0
         if self.compress_ratio:
-            compressed = shared.require_compressed_kv(self.kv_source_layer_idx, self.layer_idx)
             selected = shared.require_topk_indices(self.index_source_layer_idx, self.layer_idx)
-            main_offset = shared.compressed_kv_offsets.get(self.kv_source_layer_idx, 0)
+            if inputs.pending_main is None:
+                compressed = shared.require_compressed_kv(self.kv_source_layer_idx, self.layer_idx)
+                main_offset = shared.compressed_kv_offsets.get(self.kv_source_layer_idx, 0)
+            else:
+                compressed, main_offset, _ = inputs.pending_main
         if isinstance(compressed, CSA2CacheTensor):
             # Share this layer's decode; the KL teacher detaches its view.
             compressed = CSA2CacheQuantizer.dequantize(compressed)
@@ -749,6 +761,9 @@ class CompressedSparseAttention2Module(nn.Module):
             )
         query = self._apply_indexer_loss(inputs.indexer_output, inputs.query, compressed,
                                         document.query_segments, main_offset, shared.kl_partition)
+        if inputs.pending_main is not None:
+            query, compressed = inputs.pending_main[2].expose_main(query, compressed)
+            self._publish_compressed_kv(shared, compressed, main_offset)
         output = self._run_sparse_attention(
             query, inputs.key_value, compressed, selected, document.query_offset, document.global_length,
             document.segment_starts, document.query_segments, inputs.raw_key_offset, main_offset,

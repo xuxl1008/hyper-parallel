@@ -114,7 +114,7 @@ model:
 
 The detached teacher uses bounded FP32 chunks. Each main head normalizes
 selected compressed keys with its sink. The raw sliding window is excluded.
-KLGrad still runs during forward. Checkpoint boundaries are unchanged.
+By default KLGrad runs during forward. See the optional schedule below.
 
 Each TP rank keeps complete Indexer Q and merge-weight projections, so LI
 can select keys locally. The main Q heads and sinks remain sharded. Sum
@@ -143,6 +143,36 @@ runs on the host once per state. Tensor-only native execution masks slots.
 The CANN student returns probabilities. Recover a valid zero probability
 with FP32 selected logits and log-softmax, checking the entire packed call
 once. Negative TopK padding never triggers this fallback.
+
+## Optional CSA2 training schedule
+
+The V4.1 decoder accepts these independent training options in `model.build_options`.
+Each defaults to its original behavior.
+
+```yaml
+model:
+  build_options:
+    cache_kl_teacher: true
+    defer_kl_grad: true
+    cp_backward_overlap: both
+```
+
+- `cache_kl_teacher` retains the detached, normalized FP32 selected-key target after
+  TP SUM for one non-reentrant checkpoint invocation. It adds at most 16 MiB per
+  active source and outstanding microbatch for 8192 local queries and TopK512.
+  The per-layer raw halo and local projections still replay.
+- `defer_kl_grad` requires the CANN student adapter. It computes the student
+  gradients on backward. The public `dsa_indexer_kl` still returns the actual KL
+  in forward. To log the training KL, pass a callback via
+  `configure_kl_training(cache_teacher=True, defer_grad=True, metric=callback, overlap="both")`.
+  The callback receives one local scalar per nonempty backward in reverse layer
+  order, before replica or upstream gradient scaling.
+- `cp_backward_overlap` accepts `none`, `main` or `both`. Main dKV launches once
+  all shared users have contributed. The second stage submits Index dK before
+  the main Q expansion's backward. The eager path covers Full producers with
+  ordinary Index K gather, unquantized caches, local selection and trainable Q.
+  Reindex and Reuse consume the same differentiable banks. Other transports
+  and candidate or worker selection retain the existing autograd path.
 
 ## Quantized Linear modules
 

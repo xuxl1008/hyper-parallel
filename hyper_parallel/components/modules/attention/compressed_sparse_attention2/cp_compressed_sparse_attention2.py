@@ -46,6 +46,7 @@ from hyper_parallel.distributed.context_parallel.indexer_balance import (
 from hyper_parallel.distributed.context_parallel.sequence_dispatch import (
     async_sequence_dispatch, document_prefix_route, launch_differentiable_sequence_dispatch, sliding_window_route,
 )
+from .bank_overlap import SharedBankOverlap
 from .compressed_sparse_attention2 import (
     CSA2AttentionInputs, CSA2DocumentInputs,
     SharedCompressedAttentionState, _apply_v41_rope,
@@ -136,6 +137,7 @@ class _MainAttentionWork:
     cos: torch.Tensor
     sin: torch.Tensor
     launch_main_bank: Callable[[], Any] | None
+    overlap: SharedBankOverlap | None = None
     compressed_handle: Any = None
     query: torch.Tensor | None = None
 
@@ -151,6 +153,7 @@ class _PendingAttention:
     raw_offset: int
     main_offset: int
     raw_trim: int | None = None
+    overlap: SharedBankOverlap | None = None
 
 
 class _CPIndexer(CSA2Indexer):
@@ -167,11 +170,13 @@ class _CPIndexer(CSA2Indexer):
 
     def prepare_key(self, latent: torch.Tensor | None, cos: torch.Tensor, sin: torch.Tensor,
                     index_key: torch.Tensor | None, block_plan: Any, key_position_embeddings: tuple | None,
-                    key_plan: IndexKeyPlan | None = None) -> Any:
+                    key_plan: IndexKeyPlan | None = None, bank_overlap: SharedBankOverlap | None = None) -> Any:
         """Submit Full-layer K; Reindex reuses the already differentiable shared bank."""
         key = self._project_index_key(latent, cos, sin, index_key, key_position_embeddings)
         if not self.owns_key:
             return key
+        if bank_overlap is not None:
+            key = bank_overlap.bind_index(key)
         if self._qk_policy is not None:
             key = CSA2CacheQuantizer("indexer_k").quantize(key)
         if isinstance(key, CSA2CacheTensor):
@@ -221,12 +226,13 @@ class _CPIndexer(CSA2Indexer):
             block_plan: Any = None, key_position_embeddings: tuple | None = None,
             causal_upper: torch.Tensor | None = None, source_key_plan: IndexKeyPlan | None = None,
             owner_index_key: torch.Tensor | None = None, prepared_batch: CPBatchPlan | None = None,
+            bank_overlap: SharedBankOverlap | None = None,
     ) -> CSA2IndexerOutput:
         """Keep owner learning separate from detached worker selection storage."""
         key_plan = self._resolve_key_plan(document_lengths, source_key_plan, prepared_batch)
         if not self.owns_key and key_plan is not None and owner_index_key is None:
             raise ValueError("Reindex prefix dispatch requires the Full layer's owner KL key")
-        if self.balance_mode == "none" and key_plan is None:
+        if self.balance_mode == "none" and key_plan is None and bank_overlap is None:
             return super().forward(
                 hidden_states, query_residual, latent, compress_position_embeddings,
                 index_key=index_key, candidate_blocks=candidate_blocks, reduce_sum=reduce_sum,
@@ -239,7 +245,9 @@ class _CPIndexer(CSA2Indexer):
         wave, weights = self._prepare_selection_wave(
             hidden_states, query_residual, (cos, sin), document_lengths, prepared_batch, reduce_sum,
         )
-        prepared_key = self.prepare_key(latent, cos, sin, index_key, block_plan, key_position_embeddings, key_plan)
+        prepared_key = self.prepare_key(
+            latent, cos, sin, index_key, block_plan, key_position_embeddings, key_plan, bank_overlap,
+        )
         if prepare_attention is not None:
             prepare_attention()
         prepared = self._prepare_dispatched(wave) if wave is not None else None
@@ -248,6 +256,8 @@ class _CPIndexer(CSA2Indexer):
             weights = self.weights_proj(hidden_states.detach())
             weights = weights * (self.head_dim**-0.5 * self.global_num_heads**-0.5)
         key, owner_index_key, index_key_cache = self._consume_selection_key(prepared_key, key_plan, owner_index_key)
+        if bank_overlap is not None:
+            key = bank_overlap.expose_index(key)
         if wave is None:
             selected, candidates = self._run_selection(
                 query, key, weights, candidate_blocks, query_offset, reduce_sum,
@@ -586,7 +596,46 @@ class CPCompressedSparseAttention2(_TPCompressedSparseAttention2):
         if work.launch_main_bank is not None:
             work.compressed_handle = work.launch_main_bank()
             work.launch_main_bank = None
-        work.query = self._expand_query(work.query_residual, work.cos, work.sin)
+        qr = work.query_residual if work.overlap is None else work.overlap.qr
+        work.query = self._expand_query(qr, work.cos, work.sin)
+        if work.overlap is not None:
+            work.overlap.query = work.query
+
+    def _supports_bank_overlap(self):
+        """Require ordinary, differentiable Index K gather on a Full layer."""
+        return (self.is_kv_source and self.is_index_source and self.indexer.owns_key
+                and self.indexer.loss_coeff and self.index_k_comm == "all_gather"
+                and self.indexer_load_balance == "none" and not self.indexer.uses_candidates
+                and not self.indexer.is_candidate_source and self.indexer._qk_policy is None)
+
+    def _bank_schedule(self, qr, compressed, route, plan):
+        """Install one pair of inverse transports on eligible eager Full layers."""
+        if self._overlap_banks == "none" or not self.training or not torch.is_grad_enabled():
+            return None
+        if torch.compiler.is_compiling() or is_recomputing() or current_frame() is not None:
+            return None
+        if (compressed is None or not qr.requires_grad or isinstance(compressed, CSA2CacheTensor)
+                or not self._supports_bank_overlap()):
+            return None
+        counts = (compressed.shape[1],) * self.cp_context.size if plan is None else plan.counts
+        if not max(counts):
+            return None
+        return SharedBankOverlap(qr, compressed, route, counts, self.cp_context)
+
+    def _plan_main_bank(self, qr, compressed, route, plan):
+        """Keep the original autograd transport except when the Full layer owns its inverse."""
+        if compressed is None:
+            return None, None
+        compressed = self._apply_main_kv_qat(compressed)
+        overlap = self._bank_schedule(qr, compressed, route, plan)
+        if overlap is not None:
+            compressed = compressed.detach()
+        return partial(_launch_shared_bank, self._launch_compressed_bank, compressed, route, plan), overlap
+
+    def _raw_trim(self, document, route, graph_packing, device):
+        if graph_packing and self.cp_context.rank and _native_sparse_attention(device):
+            return document.packed.raw_halo_trim(route.global_start)
+        return None
 
     def prepare_attention_inputs(self, hidden_states: torch.Tensor, embeddings: dict,
                                  shared_state: SharedCompressedAttentionState,
@@ -604,23 +653,22 @@ class CPCompressedSparseAttention2(_TPCompressedSparseAttention2):
         else:
             qr, query = self._project_query(hidden_states, cos, sin)
         latent, compressed = self.compress_key_value(hidden_states, embeddings, plan, key_positions)
-        if compressed is not None:
-            compressed = self._apply_main_kv_qat(compressed)
-        launch_main = (None if compressed is None
-                       else partial(_launch_shared_bank, self._launch_compressed_bank, compressed, main_route, plan))
-        work = _MainAttentionWork(qr, cos, sin, launch_main) if self.is_index_source else None
+        launch_main, overlap = self._plan_main_bank(qr, compressed, main_route, plan)
+        work = _MainAttentionWork(qr, cos, sin, launch_main, overlap) if self.is_index_source else None
         compressed_handle = launch_main() if work is None and launch_main is not None else None
         indexed = self._run_indexer(
             hidden_states, qr, latent, embeddings, shared_state, document, lengths,
             block_plan=plan, key_position_embeddings=key_positions,
             prepare_attention=partial(self.prepare_attention, work) if work is not None else None,
+            bank_overlap=overlap if self._overlap_banks == "both" else None,
         )
         if work is not None:
             query, compressed_handle = work.query, work.compressed_handle
-        trim = (document.packed.raw_halo_trim(raw_route.global_start)
-                if graph_packing and self.cp_context.rank and _native_sparse_attention(hidden_states.device) else None)
+        if overlap is not None:
+            query = overlap.query
+        trim = self._raw_trim(document, raw_route, graph_packing, hidden_states.device)
         return _PendingAttention(query, raw_handle, compressed_handle, indexed, raw_route.global_start,
-                                  0 if main_route is None else main_route.global_start, trim)
+                                  0 if main_route is None else main_route.global_start, trim, overlap)
 
     def _attention_routes(self, document: CSA2DocumentInputs, length: int) -> tuple:
         """Reuse a prepared batch or build the same raw/main routes on demand."""
@@ -640,9 +688,13 @@ class CPCompressedSparseAttention2(_TPCompressedSparseAttention2):
                            shared_state: SharedCompressedAttentionState) -> CSA2AttentionInputs:
         """Resolve banks only when the owner teacher and sparse attention can consume them."""
         raw = prepared.raw_handle.wait()
+        pending = None
         if prepared.compressed_handle is not None:
             compressed = prepared.compressed_handle.wait()
-            self._publish_compressed_kv(shared_state, compressed, prepared.main_offset)
+            if prepared.overlap is None:
+                self._publish_compressed_kv(shared_state, compressed, prepared.main_offset)
+            else:
+                pending = (compressed, prepared.main_offset, prepared.overlap)
         offset = prepared.raw_offset
         if prepared.raw_trim is not None:
             # Keep the collective fixed, but match eager's compact BF16 reduction width.
@@ -650,4 +702,4 @@ class CPCompressedSparseAttention2(_TPCompressedSparseAttention2):
                 raw = CSA2CacheQuantizer.dequantize(raw)
             raw = raw[:, :, prepared.raw_trim:]
             offset = offset + prepared.raw_trim
-        return CSA2AttentionInputs(prepared.query, raw, prepared.indexer_output, offset)
+        return CSA2AttentionInputs(prepared.query, raw, prepared.indexer_output, offset, pending)

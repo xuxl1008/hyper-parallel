@@ -107,6 +107,9 @@ class DeepseekV41BuildOptions:
     indexer_balance_block_size: int | None = None
     indexer_zigzag_min_length: int | None = None
     replicate_indexer: bool = False
+    cache_kl_teacher: bool = False
+    defer_kl_grad: bool = False
+    cp_backward_overlap: str = "none"
 
 
 def build_config(

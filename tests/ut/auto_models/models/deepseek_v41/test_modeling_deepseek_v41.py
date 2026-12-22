@@ -277,13 +277,17 @@ class TestV41SharedExpert(unittest.TestCase):
                 config.v41_compress_ratios = [2, 2]
                 config.v41_kv_source_layer_ids = [0]
                 config.v41_index_source_layer_ids = [0, 1]
-                options = DeepseekV41BuildOptions(replicate_indexer=True) if enabled else DeepseekV41BuildOptions()
+                options = DeepseekV41BuildOptions(
+                    replicate_indexer=True, cache_kl_teacher=True, defer_kl_grad=True, cp_backward_overlap="both",
+                ) if enabled else DeepseekV41BuildOptions()
                 with patch("hyper_parallel.models.deepseek_v41.modeling_deepseek_v41.Path.open",
                            mock_open(read_data='{"layer_ids": []}')):
                     model = DeepseekV41Model(config, options=options)
                 self.assertEqual(len(model.layers), 2)
                 for layer in model.layers:
                     self.assertIs(layer.self_attn.replicate_indexer, enabled)
+                    self.assertEqual(layer.self_attn._overlap_banks, "both" if enabled else "none")
+                    self.assertIs(layer.self_attn._training_kl is not None, enabled)
 
     def test_model_constructor_binds_text_and_multimodal_shared_experts(self) -> None:
         """The real backbone installs the math before any EP recipe runs."""

@@ -49,6 +49,9 @@ from hyper_parallel.components.modules.attention.compressed_sparse_attention2.co
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2.cp_compressed_sparse_attention2 import (
     CPCompressedSparseAttention2, _CPIndexer, _launch_shared_bank,
 )
+from hyper_parallel.components.modules.attention.compressed_sparse_attention2.bank_overlap import (
+    SharedBankOverlap, _reverse_gather,
+)
 from hyper_parallel.components.quantization.config import LowPrecisionConfig
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2.indexer import (
     CSA2Indexer,
@@ -404,6 +407,50 @@ def test_shared_bank_exclusions_keep_owner_gradients_across_microbatches() -> No
         loss.backward()
         torch.testing.assert_close(output, loss)
         torch.testing.assert_close(value.grad, reference.grad)
+
+
+def test_shared_bank_backward_waits_for_all_consumers() -> None:
+    """Full + Reuse and Full + Reindex each issue one inverse after gradient aggregation."""
+    events = []
+    context = SimpleNamespace(mesh=SimpleNamespace(get_group=lambda: None), rank=0)
+    qr, main, index = (torch.ones(1, 3, 1, requires_grad=True) for _ in range(3))
+    schedule = SharedBankOverlap(qr, main, None, (3,), context)
+    local = schedule.bind_index(index)
+    schedule.query = schedule.qr * 2
+    schedule.query.register_hook(lambda _grad: events.append("Q"))
+    shared_index = schedule.expose_index(local)
+    loss = shared_index.sum() * 3
+    loss.register_hook(lambda _grad: events.append("KL"))
+    query, shared_main = schedule.expose_main(schedule.query + loss, main.detach())
+    objective = query.sum() + shared_main.sum() * 5 + shared_main.sum() * 7 + shared_index.sum() * 11
+
+    def reverse(rows, *_args):
+        name = "main" if not events else "index"
+        events.append(name)
+        return SimpleNamespace(wait=lambda: events.append("wait " + name) or rows)
+
+    with mock.patch("hyper_parallel.components.modules.attention.compressed_sparse_attention2."
+                    "bank_overlap._reverse_gather", side_effect=reverse) as launch:
+        objective.backward()
+    assert launch.call_count == 2
+    assert events == ["main", "KL", "index", "Q", "wait index", "wait main"]
+    torch.testing.assert_close(main.grad, torch.full_like(main, 12.))
+    torch.testing.assert_close(index.grad, torch.full_like(index, 20.))
+    torch.testing.assert_close(qr.grad, torch.full_like(qr, 2.))
+    assert schedule.index.pending is None and schedule.main.pending is None
+
+
+def test_index_inverse_restores_padding_for_an_empty_owner() -> None:
+    """All peers enter reduce-scatter when only one owner has no completed groups."""
+    grad = torch.arange(1., 4.).view(3, 1, 1)
+    handle = mock.Mock()
+    with mock.patch("torch.distributed.reduce_scatter_tensor", return_value=handle) as launch:
+        receipt = _reverse_gather(grad, (2, 0, 1), 1, None)
+    launch.assert_called_once()
+    torch.testing.assert_close(launch.call_args.args[1].flatten(), torch.tensor([1., 2., 0., 0., 3., 0.]))
+    handle.wait.assert_not_called()
+    assert receipt.wait().shape == (0, 1, 1)
+    handle.wait.assert_called_once()
 
 
 def test_checkpointed_kv_source_matches_plain_and_writes_state_once():

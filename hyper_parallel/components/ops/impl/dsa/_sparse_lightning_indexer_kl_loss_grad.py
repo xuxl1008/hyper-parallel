@@ -300,6 +300,65 @@ def _stable_prediction_log(
     return log_prediction
 
 
+def _student_step(query, key, weights, indices, target, ratio, residual, plan, chunk_size, need_loss):
+    """Use identical kernel inputs for the scalar API and deferred training."""
+    kernel, _ = _load_kl_ops()
+    with torch.no_grad(), torch.autocast(device_type=query.device.type, enabled=False):
+        if plan is None:
+            batch, length, heads, dim = query.shape
+            options, metadata = _kl_metadata(
+                query.device, batch, length, heads, dim, key.shape[1], indices.shape[-1], ratio, residual,
+            )
+            native_key = key.contiguous().view(batch, key.shape[1], 1, dim)
+            dq, dk, dw, prediction = kernel(
+                query.contiguous(), native_key, weights.float().contiguous(),
+                indices.unsqueeze(2).int().contiguous(), target.unsqueeze(2), metadata=metadata, **options,
+            )
+            gradients = dq, dk.squeeze(2), dw
+            prediction = prediction[:, :, 0]
+        else:
+            options, metadata = _tnd_kl_metadata(plan, query.device, query.shape[1], query.shape[2], ratio)
+            dq, dk, dw, prediction = kernel(
+                query, key.unsqueeze(1), weights.float(), indices, target.unsqueeze(1), metadata=metadata, **options,
+            )
+            gradients = dq, dk.squeeze(1), dw
+            prediction = prediction[:, 0].unsqueeze(0)
+            query, key, weights = query.unsqueeze(0), key.unsqueeze(0), weights.unsqueeze(0)
+            indices, target = indices[:, 0].unsqueeze(0), target.unsqueeze(0)
+        if not need_loss:
+            return gradients, None
+        log_prediction = _stable_prediction_log(prediction, query, key, weights, indices, chunk_size, plan)
+        return gradients, (target * (target.clamp_min(torch.finfo(torch.float32).tiny).log() - log_prediction)).sum()
+
+
+class _DeferredIndexerGrad(torch.autograd.Function):
+    """Private auxiliary seed. The externally visible KL API always returns a real loss."""
+
+    @staticmethod
+    def forward(ctx, query, key, weights, indices, target, ratio, residual, plan, chunk_size, metric):
+        """Leave the coefficient and query denominator on the caller's autograd graph."""
+        ctx.save_for_backward(query, key, weights, indices, target)
+        ctx.options = ratio, residual, plan, chunk_size
+        ctx.metric = metric
+        return query.new_zeros((), dtype=torch.float32)
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, seed):
+        """Launch exactly one student kernel and optionally report the unseeded sum."""
+        gradients, loss = _student_step(*ctx.saved_tensors, *ctx.options, ctx.metric is not None)
+        if ctx.metric is not None:
+            ctx.metric(loss)
+        return (*(grad.float() * seed for grad in gradients), *((None,) * 7))
+
+
+def _deferred_loss(query, key, weights, indices, target, ratio, residual, plan, chunk_size, factor, metric):
+    """Scale the logged KL independently of TP and the caller's upstream gradient."""
+    report = None if metric is None else lambda value: metric(value * factor)
+    seed = _DeferredIndexerGrad.apply(query, key, weights, indices, target, ratio, residual, plan, chunk_size, report)
+    return seed * factor
+
+
 class _SparseLightningIndexerKLLoss(torch.autograd.Function):
     """Adapt SparseLightningIndexerKLLossGrad to Hyper's scalar-loss autograd contract."""
 
@@ -325,22 +384,9 @@ class _SparseLightningIndexerKLLoss(torch.autograd.Function):
         Returns:
             Scalar KL normalized by this document segment's batch and query count.
         """
-        batch, length, heads, dim = query.shape
-        kl_grad, _ = _load_kl_ops()
-        with torch.no_grad(), torch.autocast(device_type=query.device.type, enabled=False):
-            options, metadata = _kl_metadata(
-                query.device, batch, length, heads, dim, key.shape[1], indices.shape[-1], ratio, residual,
-            )
-            # Match the canonical BSND key layout used by selection after slicing a bank.
-            native_key = key.contiguous().view(batch, key.shape[1], 1, dim)
-            dq, dk, dw, prediction = kl_grad(
-                query.contiguous(), native_key, weights.float().contiguous(),
-                indices.unsqueeze(2).int().contiguous(), target.unsqueeze(2), metadata=metadata, **options,
-            )
-            log_prediction = _stable_prediction_log(prediction[:, :, 0], query, key, weights, indices, chunk_size)
-            loss = (target * (target.clamp_min(torch.finfo(torch.float32).tiny).log() - log_prediction)).sum()
-            ctx.save_for_backward(dq, dk.squeeze(2), dw)
-            ctx.factor = coefficient / (batch * length)
+        gradients, loss = _student_step(query, key, weights, indices, target, ratio, residual, None, chunk_size, True)
+        ctx.save_for_backward(*gradients)
+        ctx.factor = coefficient / (query.shape[0] * query.shape[1])
         return loss * ctx.factor
 
     @staticmethod
@@ -365,6 +411,7 @@ def _bsnd_sparse_lightning_indexer_kl_loss(
         segment: tuple[int, int, int, int, int],
         teacher_reduce_sum: Callable[[torch.Tensor], torch.Tensor] | None,
         cache_teacher: bool = False,
+        defer_grad: bool = False, metric: Callable | None = None,
 ) -> torch.Tensor:
     """Fuse one document segment per batch item with the original KL denominator.
 
@@ -400,6 +447,11 @@ def _bsnd_sparse_lightning_indexer_kl_loss(
         attention_query[:, :, start:end], main_key[:, key_start:key_end], selected, sinks,
         scale, ratio, residual, chunk_size, teacher_reduce_sum, None,
     )
+    if defer_grad:
+        return total + _deferred_loss(
+            query[:, start:end], key[:, key_start:key_end], weights[:, start:end], selected, target,
+            ratio, residual, None, chunk_size, coefficient / (query.shape[0] * query.shape[1]), metric,
+        )
     loss = _SparseLightningIndexerKLLoss.apply(
         query[:, start:end], key[:, key_start:key_end], weights[:, start:end],
         selected, target, coefficient, chunk_size, ratio, residual,
@@ -429,19 +481,8 @@ class _SparseLightningIndexerKLLossTND(torch.autograd.Function):
             indices: torch.Tensor, target: torch.Tensor, ratio: int, plan: CSATNDPlan, chunk_size: int,
     ) -> torch.Tensor:
         """Calculate native student gradients and the original scalar KL objective."""
-        options, metadata = _tnd_kl_metadata(plan, query.device, query.shape[1], query.shape[2], ratio)
-        kernel, _ = _load_kl_ops()
-        with torch.autocast(device_type=query.device.type, enabled=False):
-            dq, dk, dw, prediction = kernel(
-                query, key.unsqueeze(1), weights.float(), indices, target.unsqueeze(1), metadata=metadata, **options,
-            )
-            # Check the complete pack once. No offset expansion or key gather on the common path.
-            log_prediction = _stable_prediction_log(
-                prediction[:, 0].unsqueeze(0), query.unsqueeze(0), key.unsqueeze(0), weights.unsqueeze(0),
-                indices[:, 0].unsqueeze(0), chunk_size, plan,
-            )[0]
-            loss = (target * (target.clamp_min(torch.finfo(torch.float32).tiny).log() - log_prediction)).sum()
-        ctx.save_for_backward(dq, dk.squeeze(1), dw)
+        gradients, loss = _student_step(query, key, weights, indices, target, ratio, 0, plan, chunk_size, True)
+        ctx.save_for_backward(*gradients)
         return loss
 
     @staticmethod
@@ -455,7 +496,7 @@ def sparse_lightning_indexer_kl_loss(
         main_key: torch.Tensor, indices: torch.Tensor, sinks: torch.Tensor, scale: float,
         coefficient: float, chunk_size: int, ratio: int, segments: tuple,
         teacher_reduce_sum: Callable[[torch.Tensor], torch.Tensor] | None = None,
-        *, cache_teacher: bool = False,
+        *, cache_teacher: bool = False, defer_grad: bool = False, metric: Callable | None = None,
 ) -> torch.Tensor:
     """Batch packed student KL without changing the detached teacher or normalization.
 
@@ -481,7 +522,7 @@ def sparse_lightning_indexer_kl_loss(
     if len(segments) == 1:
         return _bsnd_sparse_lightning_indexer_kl_loss(
             query, key, weights, attention_query, main_key, indices, sinks,
-            scale, coefficient, chunk_size, ratio, segments[0], teacher_reduce_sum, cache_teacher,
+            scale, coefficient, chunk_size, ratio, segments[0], teacher_reduce_sum, cache_teacher, defer_grad, metric,
         )
     if query.shape[0] != 1:
         raise ValueError("Packed Lightning Indexer KL requires batch size one")
@@ -493,6 +534,11 @@ def sparse_lightning_indexer_kl_loss(
     target = _target_fn(cache_teacher)(
         attention_query, main_key, selected, sinks, scale, ratio, 0, chunk_size, teacher_reduce_sum, plan,
     )
+    if defer_grad:
+        return total + _deferred_loss(
+            plan.query(query), plan.key(key), plan.query(weights), selected, target.contiguous(),
+            ratio, 0, plan, chunk_size, coefficient / query.shape[1], metric,
+        )
     loss = _SparseLightningIndexerKLLossTND.apply(
         plan.query(query), plan.key(key), plan.query(weights), selected,
         target.contiguous(), ratio, plan, chunk_size,

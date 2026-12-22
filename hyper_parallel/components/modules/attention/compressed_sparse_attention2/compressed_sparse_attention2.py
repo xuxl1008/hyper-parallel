@@ -605,9 +605,16 @@ class CompressedSparseAttention2Module(nn.Module):
         """Local and TP-only Indexers see all queries in a pack."""
         return None
 
-    def configure_kl_training(self, *, cache_teacher: bool = True) -> None:
-        """Reuse normalized CANN targets within each non-reentrant checkpoint."""
-        self._training_kl = partial(_training_indexer_kl, cache_teacher=True) if cache_teacher else None
+    def configure_kl_training(self, *, cache_teacher: bool = True, defer_grad: bool = False,
+                              metric: Callable | None = None) -> None:
+        """Optionally defer CANN KLGrad and deliver the real local KL to a backward callback."""
+        if metric is not None and not defer_grad:
+            raise ValueError("A backward KL metric requires defer_grad=True")
+        self._training_kl = None
+        if cache_teacher or defer_grad:
+            self._training_kl = partial(
+                _training_indexer_kl, cache_teacher=cache_teacher, defer_grad=defer_grad, metric=metric,
+            )
 
     def _apply_indexer_loss(
             self,

@@ -704,12 +704,14 @@ def _cann_kl(
     )
 
 
-def _training_indexer_kl(x, *args, cache_teacher, **kwargs):
+def _training_indexer_kl(x, *args, cache_teacher, defer_grad, metric, **kwargs):
     """Apply a private training schedule without changing the public scalar loss API."""
     implementation = _select_for_call(DSA_INDEXER_KL, device=x.device)
     if implementation is not _cann_kl:
+        if defer_grad:
+            raise ValueError("Deferred CSA2 training requires dsa_indexer_kl: cann")
         return implementation(x, *args, **kwargs)
-    return implementation(x, *args, cache_teacher=cache_teacher, **kwargs)
+    return implementation(x, *args, cache_teacher=cache_teacher, defer_grad=defer_grad, metric=metric, **kwargs)
 
 
 def register_dsa_indexer_kl(registry: OpRegistry) -> None:

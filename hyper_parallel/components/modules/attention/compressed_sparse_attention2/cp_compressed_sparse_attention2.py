@@ -547,6 +547,11 @@ class CPCompressedSparseAttention2(_TPCompressedSparseAttention2):
             work.launch_main_bank = None
         work.query = self._expand_query(work.query_residual, work.cos, work.sin)
 
+    def _raw_trim(self, document, route, graph_packing, device):
+        if graph_packing and self.cp_context.rank and _native_sparse_attention(device):
+            return document.packed.raw_halo_trim(route.global_start)
+        return None
+
     def prepare_attention_inputs(self, hidden_states: torch.Tensor, embeddings: dict,
                                  shared_state: SharedCompressedAttentionState,
                                  document: CSA2DocumentInputs) -> _PendingAttention:
@@ -577,8 +582,7 @@ class CPCompressedSparseAttention2(_TPCompressedSparseAttention2):
             )
             if work is not None:
                 query, compressed_handle = work.query, work.compressed_handle
-            trim = (document.packed.raw_halo_trim(raw_route.global_start)
-                    if graph_packing and self.cp_context.rank and _native_sparse_attention(hidden_states.device) else None)
+            trim = self._raw_trim(document, raw_route, graph_packing, hidden_states.device)
             return _PendingAttention(query, raw_handle, compressed_handle, indexed, raw_route.global_start,
                                       0 if main_route is None else main_route.global_start, trim)
         except BaseException:

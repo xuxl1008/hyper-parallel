@@ -635,6 +635,28 @@ class TestSparseLightningIndexerKLInterface(unittest.TestCase):
                 self.assertIs(loader(), expected)
                 self.assertIs(loader(), expected)
 
+    def test_target_cache_follows_checkpoint_invocations(self):
+        """Two outstanding microbatches retain distinct normalized targets in reverse order."""
+        self.addCleanup(DefaultDeviceType.set_device_type, DefaultDeviceType.get_device_type())
+        DefaultDeviceType.set_device_type("cpu")
+        reduce = unittest.mock.Mock(side_effect=lambda mass: mass + torch.tensor([1., 2.]))
+        materialize = unittest.mock.Mock(side_effect=lambda query, *_: query.detach())
+
+        def region(value):
+            target = kl_ops._target_fn(True)(value, None, None, None, 1., 1, 0, 8, reduce, None)
+            return (value.square() * target).sum()
+
+        inputs = [torch.tensor([[a, 2.]], requires_grad=True) for a in (2., 7.)]
+        with patch.object(kl_ops, "_teacher_mass", materialize):
+            losses = [checkpoint(region, value, use_reentrant=False) for value in inputs]
+            for loss in reversed(losses):
+                loss.backward()
+        for value in inputs:
+            mass = value.detach() + torch.tensor([1., 2.])
+            torch.testing.assert_close(value.grad, 2 * value.detach() * mass / mass.sum())
+        self.assertEqual(materialize.call_count, 2)
+        self.assertEqual(reduce.call_count, 2)
+
     def test_underflow_recovery_preserves_selective_checkpoint_cache(self):
         """Recover underflowed probabilities during strict SAC replay."""
         self.addCleanup(DefaultDeviceType.set_device_type, DefaultDeviceType.get_device_type())

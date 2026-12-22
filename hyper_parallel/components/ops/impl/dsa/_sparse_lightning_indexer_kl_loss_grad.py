@@ -23,6 +23,9 @@ import torch
 
 from hyper_parallel.components.ops.impl.dsa._lightning_indexer import validate_indexer_tensors
 from hyper_parallel.components.csa_layout import CSATNDPlan, csa_tnd_plan
+from hyper_parallel.core.activation_memory.api import checkpoint_exclude_wrapper
+from hyper_parallel.core.activation_memory.recompute_state import get_recompute_state
+from hyper_parallel.core.activation_memory.reentrant_exclude import current_frame
 
 
 _MAX_FP32_BANK_BYTES = 128 * 1024 * 1024
@@ -243,6 +246,24 @@ def causal_attention_teacher(
     return _normalize_teacher(mass, reduce_sum)
 
 
+def _teacher_target(query, key, indices, sinks, scale, ratio, residual, chunk_size, reduce, plan):
+    """Finish the detached target, including the cross-head reduction, before caching."""
+    with torch.no_grad(), torch.autocast(device_type=query.device.type, enabled=False):
+        if plan is None:
+            return causal_attention_teacher(query, key, indices, sinks, scale, ratio, residual, chunk_size, reduce)
+        mass = _packed_teacher_mass(query, key, indices, sinks, scale, ratio, plan, chunk_size)
+        return _normalize_teacher(mass, reduce)
+
+
+def _target_fn(cache_teacher):
+    """Keep targets in the owning non-reentrant invocation, never on the module."""
+    if cache_teacher and not torch.compiler.is_compiling() and current_frame() is None:
+        state = get_recompute_state()
+        if state is not None:
+            return state.get_resource(_teacher_target, lambda: checkpoint_exclude_wrapper(_teacher_target))
+    return _teacher_target
+
+
 def _stable_prediction_log(
         prediction: torch.Tensor, query: torch.Tensor, key: torch.Tensor, weights: torch.Tensor,
         indices: torch.Tensor, chunk_size: int, plan: CSATNDPlan | None = None,
@@ -343,6 +364,7 @@ def _bsnd_sparse_lightning_indexer_kl_loss(
         scale: float, coefficient: float, chunk_size: int, ratio: int,
         segment: tuple[int, int, int, int, int],
         teacher_reduce_sum: Callable[[torch.Tensor], torch.Tensor] | None,
+        cache_teacher: bool = False,
 ) -> torch.Tensor:
     """Fuse one document segment per batch item with the original KL denominator.
 
@@ -374,9 +396,9 @@ def _bsnd_sparse_lightning_indexer_kl_loss(
     selected = torch.where(selected >= 0, selected - key_start, -1)
     if selected.shape[-1] < 512:
         selected = torch.nn.functional.pad(selected, (0, 512-selected.shape[-1]), value=-1)
-    target = causal_attention_teacher(
+    target = _target_fn(cache_teacher)(
         attention_query[:, :, start:end], main_key[:, key_start:key_end], selected, sinks,
-        scale, ratio, residual, chunk_size, teacher_reduce_sum,
+        scale, ratio, residual, chunk_size, teacher_reduce_sum, None,
     )
     loss = _SparseLightningIndexerKLLoss.apply(
         query[:, start:end], key[:, key_start:key_end], weights[:, start:end],
@@ -433,6 +455,7 @@ def sparse_lightning_indexer_kl_loss(
         main_key: torch.Tensor, indices: torch.Tensor, sinks: torch.Tensor, scale: float,
         coefficient: float, chunk_size: int, ratio: int, segments: tuple,
         teacher_reduce_sum: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        *, cache_teacher: bool = False,
 ) -> torch.Tensor:
     """Batch packed student KL without changing the detached teacher or normalization.
 
@@ -458,7 +481,7 @@ def sparse_lightning_indexer_kl_loss(
     if len(segments) == 1:
         return _bsnd_sparse_lightning_indexer_kl_loss(
             query, key, weights, attention_query, main_key, indices, sinks,
-            scale, coefficient, chunk_size, ratio, segments[0], teacher_reduce_sum,
+            scale, coefficient, chunk_size, ratio, segments[0], teacher_reduce_sum, cache_teacher,
         )
     if query.shape[0] != 1:
         raise ValueError("Packed Lightning Indexer KL requires batch size one")
@@ -467,9 +490,9 @@ def sparse_lightning_indexer_kl_loss(
     if plan is None:
         return total
     selected = plan.local_indices(indices, padded_width=512)
-    with torch.no_grad(), torch.autocast(device_type=query.device.type, enabled=False):
-        mass = _packed_teacher_mass(attention_query, main_key, selected, sinks, scale, ratio, plan, chunk_size)
-        target = _normalize_teacher(mass, teacher_reduce_sum)
+    target = _target_fn(cache_teacher)(
+        attention_query, main_key, selected, sinks, scale, ratio, 0, chunk_size, teacher_reduce_sum, plan,
+    )
     loss = _SparseLightningIndexerKLLossTND.apply(
         plan.query(query), plan.key(key), plan.query(weights), selected,
         target.contiguous(), ratio, plan, chunk_size,

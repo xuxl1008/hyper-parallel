@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any
 
 import torch
@@ -28,6 +29,7 @@ from hyper_parallel.components.ops import (
     DsaQueryLayout, deepseek_sparse_attention_compressed_banks, dsa_indexer_kl,
 )
 from hyper_parallel.components.modules.common.rms_norm import RMSNorm
+from hyper_parallel.components.ops.impl.dsa.indexer_kl import _training_indexer_kl
 from hyper_parallel.components.quantization.quantizers.csa2 import CSA2CacheQuantizer
 from hyper_parallel.components.quantization.tensor.csa2_cache_tensor import CSA2CacheTensor
 from hyper_parallel.core.activation_memory.recompute_state import is_recomputing
@@ -301,6 +303,7 @@ class CompressedSparseAttention2Module(nn.Module):
         self.sliding_window = module.sliding_window
         self.scaling = module.scaling
         self.replicate_indexer = replicate_indexer
+        self._training_kl = None
         self.indexer_gradient_divisor = 1
         # Children are adopted by identity; preserve their individual training modes.
         self.training = module.training
@@ -602,6 +605,10 @@ class CompressedSparseAttention2Module(nn.Module):
         """Local and TP-only Indexers see all queries in a pack."""
         return None
 
+    def configure_kl_training(self, *, cache_teacher: bool = True) -> None:
+        """Reuse normalized CANN targets within each non-reentrant checkpoint."""
+        self._training_kl = partial(_training_indexer_kl, cache_teacher=True) if cache_teacher else None
+
     def _apply_indexer_loss(
             self,
             indexer_output: Any | None,
@@ -630,7 +637,7 @@ class CompressedSparseAttention2Module(nn.Module):
                 student, weights, teacher, selected, query_segments = partition.select(
                     student, weights, teacher, selected, query_segments, self.compress_ratio,
                 )
-            indexer_loss = dsa_indexer_kl(
+            indexer_loss = (self._training_kl or dsa_indexer_kl)(
                 student,
                 index_key,
                 weights,

@@ -747,9 +747,19 @@ class DeepseekV41Runtime(RuntimeInputAdapter):
         inputs["packed_seq_params"] = packed
         return inputs
 
+    @staticmethod
+    def _auxiliary_masks(batch, local_input_shape):
+        """Share the physical mask across both auxiliary losses independently of CE supervision."""
+        if "token_valid_mask" not in batch:
+            return {}
+        mask = batch["token_valid_mask"]
+        if not isinstance(mask, torch.Tensor) or mask.dtype != torch.bool or mask.shape != tuple(local_input_shape):
+            raise ValueError("token_valid_mask must be a bool tensor matching the CP-local input_ids")
+        return {"kl_token_valid_mask": mask, "router_token_mask": mask}
+
     def runtime_input_fields(self) -> tuple[str, ...]:
         """Declare the stable set of model inputs produced by this instance."""
-        fields = ["packed_seq_params", "image_layout", "kl_token_valid_mask"]
+        fields = ["packed_seq_params", "image_layout", "kl_token_valid_mask", "router_token_mask"]
         if self.include_position_ids:
             fields.append("position_ids")
         if self.include_image_sequence_start:
@@ -783,11 +793,7 @@ class DeepseekV41Runtime(RuntimeInputAdapter):
                 global_sequence_length=cp_size * local_sequence_length,
             )
         }
-        if "token_valid_mask" in batch:
-            mask = batch["token_valid_mask"]
-            if not isinstance(mask, torch.Tensor) or mask.dtype != torch.bool or mask.shape != tuple(local_input_shape):
-                raise ValueError("token_valid_mask must be a bool tensor matching the CP-local input_ids")
-            runtime_inputs["kl_token_valid_mask"] = mask
+        runtime_inputs.update(self._auxiliary_masks(batch, local_input_shape))
         cp_start = runtime_inputs["packed_seq_params"].local_query_start
         if self.include_position_ids:
             input_ids = batch["input_ids"]

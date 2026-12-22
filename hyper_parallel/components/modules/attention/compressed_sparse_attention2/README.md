@@ -126,8 +126,10 @@ only for loss-parallel training that sums replica gradients.
 
 The online text and VLM recipes enable `emit_token_valid_mask`. The bool
 mask covers real tokens including prompt tokens with ignored CE labels.
-Only KL removes physical padding. Main attention, LI and shared TopK keep
-their original shapes. Empty-prefix real queries contribute zero to the
+The runtime shares this mask with Indexer KL and MoE routing statistics.
+Otherwise the router auxiliary gradient can enter a zero padding row and
+grow through repeated normalization. Main attention, LI and shared TopK
+keep their original shapes. Empty-prefix real queries contribute zero to the
 numerator and one to the token count. An all-padding rank retains zero
 gradients and participates in the CP collectives.
 

@@ -120,6 +120,17 @@ def _collate_packed_boundaries(
     return torch.cat(boundary_parts)
 
 
+def _mark_real_tokens(rows, enabled):
+    """Mark real inputs before padding without modifying the dataset's examples."""
+    if not enabled:
+        return rows
+    return [
+        row if "token_valid_mask" in row else
+        {**row, "token_valid_mask": torch.ones_like(row["input_ids"], dtype=torch.bool)}
+        for row in rows
+    ]
+
+
 def _collate_packed_samples(
         packed_samples: Sequence[Mapping[str, Any]],
         alignment_size: int,
@@ -165,12 +176,7 @@ def _collate_packed_samples(
 
     # Token fields become [B, T]; media retain their modality-specific leading dimension.
     batch = {}
-    if emit_token_valid_mask:
-        packed_samples = [
-            row if "token_valid_mask" in row else
-            {**row, "token_valid_mask": torch.ones_like(row["input_ids"], dtype=torch.bool)}
-            for row in packed_samples
-        ]
+    packed_samples = _mark_real_tokens(packed_samples, emit_token_valid_mask)
     fields = set().union(*(sample.keys() for sample in packed_samples)) - {"cu_seq_lens", "packing_length"}
     image_fields = {"image_patch_lengths", "image_vit_grid_hw", "image_llm_grid_hw", "image_token_starts"}
 

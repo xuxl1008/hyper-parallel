@@ -136,7 +136,6 @@ def _collate_packed_samples(
         alignment_size: int,
         pad_to_length: int | None,
         max_seq_len: int | None,
-        emit_token_valid_mask: bool = False,
 ) -> dict[str, Any]:
     """Pad packed samples into [B, T] token tensors and collate their metadata.
 
@@ -146,7 +145,6 @@ def _collate_packed_samples(
         alignment_size: Required TP * CP sequence-length alignment.
         pad_to_length: Fixed sequence length, or None to align the longest sample.
         max_seq_len: Upper bound on the padded sequence length.
-        emit_token_valid_mask: Distinguish physical padding from ignored CE labels.
 
     Returns:
         Padded token tensors with combined document boundaries and media fields.
@@ -176,7 +174,6 @@ def _collate_packed_samples(
 
     # Token fields become [B, T]; media retain their modality-specific leading dimension.
     batch = {}
-    packed_samples = _mark_real_tokens(packed_samples, emit_token_valid_mask)
     fields = set().union(*(sample.keys() for sample in packed_samples)) - {"cu_seq_lens", "packing_length"}
     image_fields = {"image_patch_lengths", "image_vit_grid_hw", "image_llm_grid_hw", "image_token_starts"}
 
@@ -256,7 +253,8 @@ class TextPackingCollator:
     def _collate_rows(self, rows: Sequence[Mapping[str, Any]]) -> Mapping[str, Any]:
         """Mark only physical padding, including each independent row's alignment tail."""
         return _collate_packed_samples(
-            rows, self.alignment_size, self.pad_to_length, self.max_seq_len, self.emit_token_valid_mask,
+            _mark_real_tokens(rows, self.emit_token_valid_mask),
+            self.alignment_size, self.pad_to_length, self.max_seq_len,
         )
 
 
@@ -286,7 +284,8 @@ class OmniCollator:
             raise ValueError("model_samples must contain at least one Omni sample")
 
         aligned_batch = _collate_packed_samples(
-            model_samples, self.alignment_size, self.pad_to_length, self.max_seq_len, self.emit_token_valid_mask,
+            _mark_real_tokens(model_samples, self.emit_token_valid_mask),
+            self.alignment_size, self.pad_to_length, self.max_seq_len,
         )
 
         if logger.isEnabledFor(logging.DEBUG) and aligned_batch["input_ids"].device.type == "cpu":

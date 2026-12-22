@@ -362,6 +362,46 @@ class TestSparseLightningIndexerKL(unittest.TestCase):
         for tensor in (query, key, weights):
             torch.testing.assert_close(tensor.grad, torch.full_like(tensor, 3.))
 
+    def test_deferred_student_uses_backward_seed_and_optional_metric(self):
+        """BSND and TND use the same gradients, including the denominator for empty-prefix rows."""
+        cases = [(((0, 4, 0, 2, 0),), [[-1], [0], [0], [1]]),
+                 (((0, 1, 0, 0, 1), (1, 3, 0, 1, 0), (3, 5, 1, 2, 0)), [[-1], [-1], [0], [-1], [1]])]
+
+        def kernel(q, k, w, _ids, target, **_kwargs):
+            return q * 2, k * 3, w * 5, target * .75
+
+        for segments, ids in cases:
+            length = len(ids)
+            q = torch.ones(1, length, 2, 4)
+            k = torch.ones(1, 2, 4)
+            w = torch.ones(1, length, 2)
+            args = q.transpose(1, 2), k, torch.tensor([ids]), torch.zeros(2), .5, .7, 2, 2, segments
+            reference = None
+            for defer, report in ((False, False), (True, True), (True, False)):
+                with self.subTest(packed=len(segments) > 1, defer=defer, report=report):
+                    student = [v.clone().requires_grad_() for v in (q, k, w)]
+                    calls = unittest.mock.Mock(side_effect=kernel)
+                    values = []
+                    with patch.object(kl_ops, "_load_kl_ops", return_value=(calls, None)), \
+                            patch.object(kl_ops, "_kl_metadata", return_value=({}, None)), \
+                            patch.object(kl_ops, "_tnd_kl_metadata", return_value=({}, None)), \
+                            patch.object(kl_ops, "_stable_prediction_log", wraps=_stable_prediction_log) as restore:
+                        result = kl_ops.sparse_lightning_indexer_kl_loss(
+                            *student, *args, defer_grad=defer, metric=values.append if report else None,
+                        )
+                        self.assertEqual(calls.call_count, int(not defer))
+                        result.backward(torch.tensor(.37))
+                        calls.assert_called_once()
+                        self.assertEqual(restore.call_count, int(not defer or report))
+                    if not defer:
+                        reference = result.detach(), [v.grad for v in student]
+                        continue
+                    self.assertEqual(len(values), int(report))
+                    if report:
+                        torch.testing.assert_close(values[0], reference[0])
+                    for tensor, expected in zip(student, reference[1]):
+                        torch.testing.assert_close(tensor.grad, expected)
+
     def test_prefix_teacher_matches_selected_teacher(self):
         """Cover partial/full transition, a zero row, and odd CP offsets."""
         torch.manual_seed(975)
@@ -634,6 +674,28 @@ class TestSparseLightningIndexerKLInterface(unittest.TestCase):
                 expected = dispatcher if dispatcher is not None else package_entry
                 self.assertIs(loader(), expected)
                 self.assertIs(loader(), expected)
+
+    def test_target_cache_follows_checkpoint_invocations(self):
+        """Two outstanding microbatches retain distinct normalized targets in reverse order."""
+        self.addCleanup(DefaultDeviceType.set_device_type, DefaultDeviceType.get_device_type())
+        DefaultDeviceType.set_device_type("cpu")
+        reduce = unittest.mock.Mock(side_effect=lambda mass: mass + torch.tensor([1., 2.]))
+        materialize = unittest.mock.Mock(side_effect=lambda query, *_: query.detach())
+
+        def region(value):
+            target = kl_ops._target_fn(True)(value, None, None, None, 1., 1, 0, 8, reduce, None)
+            return (value.square() * target).sum()
+
+        inputs = [torch.tensor([[a, 2.]], requires_grad=True) for a in (2., 7.)]
+        with patch.object(kl_ops, "_teacher_mass", materialize):
+            losses = [checkpoint(region, value, use_reentrant=False) for value in inputs]
+            for loss in reversed(losses):
+                loss.backward()
+        for value in inputs:
+            mass = value.detach() + torch.tensor([1., 2.])
+            torch.testing.assert_close(value.grad, 2 * value.detach() * mass / mass.sum())
+        self.assertEqual(materialize.call_count, 2)
+        self.assertEqual(reduce.call_count, 2)
 
     def test_underflow_recovery_preserves_selective_checkpoint_cache(self):
         """Recover underflowed probabilities during strict SAC replay."""

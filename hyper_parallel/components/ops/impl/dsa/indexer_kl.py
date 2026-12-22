@@ -684,6 +684,7 @@ def _cann_kl(
     sinks: torch.Tensor, *, attention_scale: float, loss_coeff: float, query_chunk_size: int = 256,
     reduce_sum: ReduceSum | None = None, layout: DsaQueryLayout | None = None,
     teacher_reduce_sum: ReduceSum | None = None,
+    **training: Any,
 ) -> torch.Tensor:
     """Validate compressed selections and invoke the fused CANN KL adapter."""
     reason = _indexer_kl_input_error(x, index_key, topk_indices, layout, reduce_sum)
@@ -699,8 +700,18 @@ def _cann_kl(
     return sparse_lightning_indexer_kl_loss(
         x, index_key, merge_weight, attention_query.detach(), compressed_key.detach(),
         indices, sinks.detach(), attention_scale, loss_coeff, query_chunk_size, layout.compress_ratio, layout.segments,
-        teacher_reduce_sum,
+        teacher_reduce_sum, **training,
     )
+
+
+def _training_indexer_kl(x, *args, cache_teacher, defer_grad, metric, **kwargs):
+    """Apply a private training schedule without changing the public scalar loss API."""
+    implementation = _select_for_call(DSA_INDEXER_KL, device=x.device)
+    if implementation is not _cann_kl:
+        if defer_grad:
+            raise ValueError("Deferred CSA2 training requires dsa_indexer_kl: cann")
+        return implementation(x, *args, **kwargs)
+    return implementation(x, *args, cache_teacher=cache_teacher, defer_grad=defer_grad, metric=metric, **kwargs)
 
 
 def register_dsa_indexer_kl(registry: OpRegistry) -> None:

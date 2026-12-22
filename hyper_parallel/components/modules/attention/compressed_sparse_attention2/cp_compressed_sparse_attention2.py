@@ -552,9 +552,13 @@ class CPCompressedSparseAttention2(_TPCompressedSparseAttention2):
 
     def exchange_attention(self, prepared: _PendingAttention,
                            shared_state: SharedCompressedAttentionState) -> CSA2AttentionInputs:
-        """Resolve banks only when the owner teacher and sparse attention can consume them."""
-        raw = prepared.raw_handle.wait()
-        if prepared.compressed_handle is not None:
-            compressed = prepared.compressed_handle.wait()
-            self._publish_compressed_kv(shared_state, compressed, prepared.main_offset)
-        return CSA2AttentionInputs(prepared.query, raw, prepared.indexer_output, prepared.raw_offset)
+        """Publish Main KV for the teacher while raw SWA is still in flight."""
+        try:
+            if prepared.compressed_handle is not None:
+                compressed = prepared.compressed_handle.wait()
+                self._publish_compressed_kv(shared_state, compressed, prepared.main_offset)
+        except BaseException:
+            prepared.raw_handle.wait()
+            raise
+        return CSA2AttentionInputs(prepared.query, None, prepared.indexer_output, prepared.raw_offset,
+                                   raw_handle=prepared.raw_handle)

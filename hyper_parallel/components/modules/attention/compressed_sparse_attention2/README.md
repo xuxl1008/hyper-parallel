@@ -92,6 +92,21 @@ coordinates. The conversion preserves the existing attention TP/fusion constrain
 Model callers bypassing the data pipeline must provide the same flattened inputs
 and global packed metadata themselves.
 
+## Checkpoint replay of shared banks and teacher probabilities
+
+Non-reentrant CP checkpoints reuse the completed Main KV and Index K
+transfers of each Full layer. The raw SWA halo and local projections replay.
+Keep the first forward's shared autograd edges until all users have contributed.
+
+To also retain detached teacher probabilities, call
+`layer.self_attn.configure_kl_training(cache_teacher=True)` on the constructed
+CSA2 attention layers before training. This optional CANN KL setting defaults
+to off and can be disabled by passing `False`. It saves one FP32 target for each
+nonempty loss in an outstanding checkpoint invocation. With 8192 local query
+rows and TopK512, the target occupies up to 16 MiB per source and microbatch.
+Student gradients and the scalar KL are still computed on both passes.
+The public scalar loss API and native autograd path are unchanged.
+
 ## Quantized Linear modules
 
 CSA2 Linear quantization is disabled by default. Select `linear_format: mxfp8`

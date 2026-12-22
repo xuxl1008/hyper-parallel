@@ -32,7 +32,7 @@ from hyper_parallel.data.constants import (
     OMNI_CP_TOKEN_FIELDS,
 )
 from hyper_parallel.data.dataset_logging import get_dataset_logger
-from hyper_parallel.data.batching.packing import SamplePacker
+from hyper_parallel.data.batching.packing import SamplePacker, with_valid_masks
 
 logger = get_dataset_logger(__name__)
 
@@ -118,17 +118,6 @@ def _collate_packed_boundaries(
             boundary_parts.append(boundaries.new_tensor([(batch_index + 1) * target_length]))
 
     return torch.cat(boundary_parts)
-
-
-def _mark_real_tokens(rows, enabled):
-    """Mark real inputs before padding without modifying the dataset's examples."""
-    if not enabled:
-        return rows
-    return [
-        row if "token_valid_mask" in row else
-        {**row, "token_valid_mask": torch.ones_like(row["input_ids"], dtype=torch.bool)}
-        for row in rows
-    ]
 
 
 def _collate_packed_samples(
@@ -253,7 +242,7 @@ class TextPackingCollator:
     def _collate_rows(self, rows: Sequence[Mapping[str, Any]]) -> Mapping[str, Any]:
         """Mark only physical padding, including each independent row's alignment tail."""
         return _collate_packed_samples(
-            _mark_real_tokens(rows, self.emit_token_valid_mask),
+            with_valid_masks(rows, enabled=self.emit_token_valid_mask),
             self.alignment_size, self.pad_to_length, self.max_seq_len,
         )
 
@@ -284,7 +273,7 @@ class OmniCollator:
             raise ValueError("model_samples must contain at least one Omni sample")
 
         aligned_batch = _collate_packed_samples(
-            _mark_real_tokens(model_samples, self.emit_token_valid_mask),
+            with_valid_masks(model_samples, enabled=self.emit_token_valid_mask),
             self.alignment_size, self.pad_to_length, self.max_seq_len,
         )
 

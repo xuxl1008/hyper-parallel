@@ -40,6 +40,7 @@ from hyper_parallel.components.ops.impl.dsa.indexer import DSA_INDEXER
 from hyper_parallel.components.ops.impl.dsa.indexer_kl import DSA_INDEXER_KL
 from hyper_parallel.components.ops.impl.dsa.sparse_attention import DSA_COMPRESSED_BANKS
 from hyper_parallel.components.ops.registry import builtin_registry
+from hyper_parallel.data.batching.packing import sample_valid_mask
 from hyper_parallel.data.batching.runtime_input import (
     IndexedBoundaryResolver,
     RuntimeInputAdapter,
@@ -186,6 +187,7 @@ class _DeepseekV41OmniTransformBase(OmniDataTransform):
         if pad_token_id is None:
             raise ValueError("Sample alignment requires a tokenizer pad_token_id or eos_token_id")
 
+        sample["token_valid_mask"] = torch.nn.functional.pad(sample_valid_mask(sample), (0, pad_length), value=False)
         for field, pad_value in (("input_ids", pad_token_id), ("labels", IGNORE_INDEX), ("token_types", TEXT)):
             sample[field] = torch.nn.functional.pad(sample[field], (0, pad_length), value=pad_value)
         return sample

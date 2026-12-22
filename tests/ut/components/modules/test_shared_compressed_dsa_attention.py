@@ -591,8 +591,9 @@ class TestPackedCacheAttentionRouting(unittest.TestCase):
         student = torch.ones(1, 2, 1, 16, requires_grad=True)
         indexed = SimpleNamespace(owner_index_key=None, index_query=student, index_key=torch.ones(1, 2, 16),
                                   merge_weight=torch.ones(1, 2, 1), topk_indices=indices)
-        inputs = SimpleNamespace(query=query, key_value=torch.ones(1, 1, 2, 32, dtype=torch.bfloat16),
-                                 indexer_output=indexed, raw_key_offset=0)
+        inputs = attention_impl.CSA2AttentionInputs(
+            query=query, key_value=torch.ones(1, 1, 2, 32, dtype=torch.bfloat16), indexer_output=indexed,
+        )
         document = SimpleNamespace(query_segments=((0, 2, 0, 2, 0),), query_offset=0, global_length=2,
                                    segment_starts=None, raw_document_starts=(), global_key_length=2)
         state = attention_impl.SharedCompressedAttentionState()

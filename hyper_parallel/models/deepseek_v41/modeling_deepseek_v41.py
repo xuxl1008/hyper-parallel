@@ -396,6 +396,11 @@ class DeepseekV41DecoderLayer(GradientCheckpointingLayer):
             indexer_balance_block_size=options.indexer_balance_block_size,
             indexer_zigzag_min_length=options.indexer_zigzag_min_length,
         )
+        if options.cache_kl_teacher or options.defer_kl_grad or options.cp_backward_overlap != "none":
+            self.self_attn.configure_kl_training(
+                cache_teacher=options.cache_kl_teacher, defer_grad=options.defer_kl_grad,
+                overlap=options.cp_backward_overlap,
+            )
         self.mlp = DeepseekV41MoE(config, context=context, options=options)
         self.input_layernorm = RMSNorm(hidden_size=config.hidden_size, eps=config.rms_norm_eps, context=context)
         self.post_attention_layernorm = RMSNorm(

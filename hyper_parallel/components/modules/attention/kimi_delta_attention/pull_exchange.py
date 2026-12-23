@@ -94,6 +94,8 @@ class PullDocuments(DocumentExchange):
 
     def __post_init__(self):
         super().__post_init__()
+        if self.packet_schedule is not None:
+            raise ValueError("State pull uses the fixed packet layout of its arena")
         if self.read_after not in ("offer", "publish", "consume") or (self.early and self.read_after == "consume"):
             raise ValueError("Invalid state-pull read dependency")
         if self.method != "neighbor":

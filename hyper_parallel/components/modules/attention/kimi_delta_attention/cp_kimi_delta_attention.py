@@ -57,7 +57,7 @@ from hyper_parallel.core.dtensor.device_mesh import DeviceMesh
 from hyper_parallel.distributed.context_parallel.collectives import exchange_sequence_heads
 from hyper_parallel.distributed.module_binding import ParallelModuleSpec
 from .document_endpoints import endpoint_cut, split_endpoints
-from .document_exchange import DocumentExchange, document_scan, packed_state_route
+from .document_exchange import DocumentExchange, HeadPacketSchedule, document_scan, packed_state_route
 from .pull_exchange import PullDocuments, PullExchange, PullState
 from .kimi_delta_attention import KimiDeltaAttentionModule
 from .cp_recursive_doubling import KDAStateRecursiveDoubling
@@ -225,7 +225,8 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
         else:
             self.state_cp = PullState(arena, batch_reset=batch_reset)
 
-    def bind_document_exchange(self, *, sparse_transitions: bool = True, policy: bool | str = "auto") -> None:
+    def bind_document_exchange(self, *, sparse_transitions: bool = True, policy: bool | str = "auto",
+                               packet_schedule: HeadPacketSchedule | None = None) -> None:
         """Opt in to packed Ascend C training on an ordered state mesh.
 
         P2P uses p2p_head_chunks to packetize ready states, leaving Prepare and local
@@ -236,6 +237,8 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
                 False keeps a second fixed-width row. A P2P layer sends only actual neighbor states.
             policy: False for one local scan, True for two halves, "auto" for a conservative split,
                 or "three" to separate the independent body.
+            packet_schedule: Identical offline packet table on every P2P rank. Requires
+                p2p_head_chunks=1. A different sequence length falls back to one packet.
         """
         if (self.backend != "ascendc" or self.state_mesh is None or self.local_state_mode != "single"
                 or self.state_cp_method not in ("p2p", "allgather")):
@@ -245,17 +248,24 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
         if not isinstance(sparse_transitions, bool):
             raise ValueError("sparse_transitions must be a bool")
         method = "neighbor" if self.state_cp_method == "p2p" else ("sparse" if sparse_transitions else "wide")
-        self.state_cp = DocumentExchange(method, policy)
+        if packet_schedule is not None and (
+                not isinstance(packet_schedule, HeadPacketSchedule) or self.p2p_head_chunks != 1
+                or packet_schedule.heads != self.num_v_heads // self.ulysses_size
+                or len(packet_schedule.by_depth) != self.state_size):
+            raise ValueError("Expected a packet schedule matching state group and heads without manual splitting")
+        self.state_cp = DocumentExchange(method, policy, packet_schedule)
 
     def bind_direct_rd(self, transport: DirectTransport | None = None, *, early: bool = False,
                        shard_group: Any = None, document_routing: bool = False,
                        direct_endpoints: bool | str = False, summary_mode: str = "native",
                        parallel_prefix: bool = False, prefix_stream: Any = None,
-                       packed_host_size: int | None = None) -> None:
+                       packed_host_size: int | None = None, batch_p2p: bool = False) -> None:
         """Attach optional direct RD resources after parallel binding and before training.
 
         Args:
-            transport: Shared stream-ordered provider using global ranks. None uses batch P2P.
+            transport: Shared stream-ordered provider using global ranks. None uses HCCL.
+            batch_p2p: Opt into grouped HCCL submissions on a qualified stack. Set identically
+                on all ranks before training. The default posts separate receive and send requests.
             early: Offer receive buffers before local compute. Requires a provider.
             shard_group: Contiguous block in the state group for dense or packed batch-one summaries.
             document_routing: Bypass summary sharding on packed calls without long cross-block dependencies.
@@ -290,7 +300,7 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
         self.state_cp.configure(transport, early=early, shard_group=shard_group,
                                 document_routing=document_routing, direct_endpoints=direct_endpoints,
                                 heads=self.num_v_heads // self.ulysses_size, summary_mode=summary_mode,
-                                parallel_prefix=parallel_prefix, prefix_stream=prefix_stream)
+                                parallel_prefix=parallel_prefix, prefix_stream=prefix_stream, batch_p2p=batch_p2p)
         self._packed_host_size = packed_host_size
 
     def _run_state_backend(self, operands: tuple, info: PackedSequenceInfo | None,
@@ -312,13 +322,16 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
                     return self.run_local_core(operands, info, a_log, dt_bias)
                 if route != "direct_rd":
                     executor = DocumentExchange(route)
+            packets = self.p2p_head_chunks
+            if isinstance(executor, DocumentExchange) and executor.packet_schedule is not None:
+                packets = executor.packet_schedule.select(info, operands[0].shape[2])
             # FSDP may expose BF16 compute weights; native gates require FP32, as in the local core.
             return ascendc_state_kda(
                 *operands, a_log=a_log.float(), dt_bias=dt_bias.float(), lower_bound=self.lower_bound,
                 state_cp=executor, cp_mesh=self.state_mesh, sequence_info=info,
                 local_state_mode=self.local_state_mode, local_segments=self.local_segments,
                 cache_segment_boundary=self.cache_segment_boundary,
-                p2p_head_chunks=self.p2p_head_chunks,
+                p2p_head_chunks=packets,
                 reuse_cp_state_on_recompute=self.reuse_cp_state_on_recompute, cache_key=self._cp_entry_key)
         if self.backend != "triton":
             raise NotImplementedError("KDA state CP requires Triton or Ascend C; eager supports local/pure Ulysses")

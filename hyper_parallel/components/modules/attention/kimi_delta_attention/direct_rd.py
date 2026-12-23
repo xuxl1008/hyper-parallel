@@ -177,8 +177,9 @@ class KDAStateDirectRD(KDAStateRecursiveDoubling):
     """
 
     def __init__(self, group: Any, rank: int, ranks: tuple[int, ...]) -> None:
-        """Use the existing state group for batch P2P until explicitly bound."""
+        """Use individual HCCL requests unless the group opts into batched work."""
         super().__init__(group, rank, ranks)
+        self.exchange.batch_p2p = False
         self.transport: DirectTransport | None = None
         self.early = False
         self.shard_group = None
@@ -191,11 +192,13 @@ class KDAStateDirectRD(KDAStateRecursiveDoubling):
 
     def configure(self, transport: DirectTransport | None, *, early: bool, shard_group: Any, heads: int,
                   document_routing: bool = False, direct_endpoints: bool | str = False,
-                  summary_mode: str = "native", parallel_prefix: bool = False, prefix_stream: Any = None) -> None:
+                  summary_mode: str = "native", parallel_prefix: bool = False, prefix_stream: Any = None,
+                  batch_p2p: bool = False) -> None:
         """Bind precreated resources before the first forward.
 
         Args:
-            transport: Stream-ordered direct transfers, or None for HCCL batch P2P.
+            transport: Stream-ordered direct transfers, or None for HCCL.
+            batch_p2p: Submit a batch of HCCL requests. Must agree across the state group.
             early: Publish receive addresses before producing local maps.
             shard_group: Optional ordered, contiguous block of the state mesh.
             heads: Number of value heads on this state lane.
@@ -205,6 +208,8 @@ class KDAStateDirectRD(KDAStateRecursiveDoubling):
             parallel_prefix: Use ordered doubling within a sharded block instead of a serial scan.
             prefix_stream: Optional caller-owned stream for local prefix computation during outer RD.
         """
+        if not isinstance(batch_p2p, bool) or (batch_p2p and transport is not None):
+            raise ValueError("batch_p2p requires a boolean flag and the HCCL transport")
         if not isinstance(early, bool) or (early and transport is None):
             raise ValueError("Early receive publication requires a direct transport")
         if summary_mode not in ("native", "scan"):
@@ -229,6 +234,7 @@ class KDAStateDirectRD(KDAStateRecursiveDoubling):
                 raise ValueError("Summary subgroup must be a contiguous ordered block of the state group")
         if transport is not None:
             transport.validate(peers, self.device)
+        self.exchange.batch_p2p = batch_p2p
         self.shard_group, self.shard_size = shard_group, width
         self.transport, self.early = transport, early
         self.document_routing, self.direct_endpoints = document_routing, direct_endpoints

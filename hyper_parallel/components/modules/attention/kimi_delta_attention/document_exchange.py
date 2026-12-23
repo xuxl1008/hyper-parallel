@@ -19,6 +19,8 @@ from bisect import bisect_left, bisect_right
 from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import lru_cache
+from math import isfinite
+from statistics import quantiles
 from typing import Any
 
 import torch
@@ -67,18 +69,110 @@ def packed_state_route(documents: PackedDocumentInfo, length: int, group_size: i
     return "neighbor" if depth == 2 else "direct_rd"
 
 
+@lru_cache(maxsize=128)
+def _longest_chain(documents: PackedDocumentInfo, length: int) -> int:
+    """Count edges on the longest document, including fragments at both ends."""
+    offsets = documents.offsets
+    return max((end - 1) // length - start // length for start, end in zip(offsets, offsets[1:]))
+
+
+@dataclass(frozen=True)
+class HeadPacketSchedule:
+    """Offline calibration for one post-Ulysses shape and ordered state mesh.
+
+    Entry d gives the head packet count for a longest chain of d edges.
+    Supply identical tables on all ranks. Keep a single packet for absent or
+    one-hop chains and for depths outside the calibrated range.
+    """
+
+    heads: int
+    tokens: int
+    by_depth: tuple[int, ...]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.by_depth, tuple):
+            raise ValueError("Packet counts must be an immutable tuple")
+        values = (self.heads, self.tokens, *self.by_depth)
+        if any(type(n) is not int or n < 1 for n in values):
+            raise ValueError("Calibration dimensions and packet counts must be positive integers")
+        if self.by_depth[:2] != (1, 1) or max(self.by_depth) > self.heads:
+            raise ValueError("Expected one count per depth, starting with (1, 1) and bounded by local heads")
+
+    @classmethod
+    def calibrate(cls, heads: int, tokens: int, ranks: int, samples: dict[int, dict[int, list[float]]],
+                  margin: float = 0.005) -> HeadPacketSchedule:
+        """Build an offline schedule from paired measurements on one device mesh.
+
+        Args:
+            heads: Local heads after Ulysses.
+            tokens: Tokens per state rank.
+            ranks: State group size.
+            samples: Depth to packet count to positive, paired, slowest-rank times.
+                Include one packet at every measured depth and at least four repeats.
+            margin: Minimum fractional saving and tolerance for preferring fewer packets.
+
+        Returns:
+            A shared schedule. Only depths between measured anchors are interpolated.
+        """
+        if type(ranks) is not int or ranks < 2 or not 0 <= margin < 1:
+            raise ValueError("Expected at least two ranks and a fractional margin")
+        counts = [1] * ranks
+        gains = {}
+        for depth, curves in samples.items():
+            if type(depth) is not int or not 2 <= depth < ranks or 1 not in curves or len(curves[1]) < 4:
+                raise ValueError("Expected multi-hop samples paired with at least four single-packet measurements")
+            reference = curves[1]
+            gains[depth] = {}
+            if any(not isfinite(t) or t <= 0 for t in reference):
+                raise ValueError("Single-packet measurements must be finite and positive")
+            for packets, times in curves.items():
+                if (type(packets) is not int or not 1 <= packets <= heads or len(times) != len(reference)
+                        or any(not isfinite(t) or t <= 0 for t in times)):
+                    raise ValueError("Invalid packet count or unpaired timing samples")
+                savings = [1 - t / base for t, base in zip(times, reference)]
+                gains[depth][packets] = quantiles(savings, method="inclusive")[0]
+        anchors = sorted(gains)
+        for left, right in zip(anchors, anchors[1:]):
+            for depth in range(left + 1, right):
+                fraction = (depth - left) / (right - left)
+                gains[depth] = {k: (1 - fraction) * gains[left][k] + fraction * gains[right][k]
+                                for k in gains[left].keys() & gains[right].keys()}
+        for depth, scores in gains.items():
+            best = max(scores.values())
+            choice = min(k for k, saving in scores.items() if saving >= best - margin)
+            if scores[choice] > margin:
+                counts[depth] = choice
+        return cls(heads, tokens, tuple(counts))
+
+    def select(self, info: PackedSequenceInfo | None, heads: int) -> int:
+        """Choose once per invocation from the global row, never from local fragment lengths.
+
+        Args:
+            info: Packed state-group metadata after any Ulysses exchange.
+            heads: Number of local heads in this invocation.
+        """
+        if (info is None or heads != self.heads or info.length != self.tokens
+                or info.global_offsets[-1] != self.tokens * len(self.by_depth)):
+            return 1
+        return self.by_depth[_longest_chain(info.documents, self.tokens)]
+
+
 @dataclass(frozen=True)
 class DocumentExchange:
     """Experimental packed scan. Choose the same method and policy across the state group."""
 
     method: str
     policy: bool | str = "auto"
+    packet_schedule: HeadPacketSchedule | None = None
     # Each rank owns its own published state. No group leader packs multiple ranks.
     width = 1
 
     def __post_init__(self):
         if self.method not in ("neighbor", "sparse", "wide"):
             raise ValueError("Expected neighbor, sparse or wide KDA document exchange")
+        if self.packet_schedule is not None and (
+                self.method != "neighbor" or not isinstance(self.packet_schedule, HeadPacketSchedule)):
+            raise ValueError("HeadPacketSchedule applies only to neighbor exchange")
         endpoint_cut(None, self.policy)
 
     def relay(self, exchange: Any, forward: bool, reference: torch.Tensor) -> _Transaction:

@@ -21,7 +21,7 @@ import torch
 import torch.distributed as dist
 
 from hyper_parallel.components.modules.attention.kimi_delta_attention.document_exchange import (
-    DocumentExchange, document_path,
+    DocumentExchange, HeadPacketSchedule, document_path,
 )
 from hyper_parallel.components.modules.attention.kimi_delta_attention.document_endpoints import endpoint_cut
 from hyper_parallel.components.modules.attention.linear_attention_utils.cp_state_exchange import NativeStateExchange
@@ -32,6 +32,32 @@ from hyper_parallel.components.modules.attention.linear_attention_utils.sequence
 
 class TestDocumentExchange(TestCase):
     """Direction-specific control edges and matrix consumers."""
+
+    def test_packet_schedule(self):
+        """Feature: Calibrated packet counts for document P2P.
+        Description: Vary offsets, shape and rank, including an edge exactly at a shard boundary.
+        Expectation: All ranks use the same count. Uncalibrated shapes retain one packet.
+        """
+        plan = HeadPacketSchedule(12, 8, (1, 1, 2, 4))
+        for offsets, chosen in (((0, 16, 32), 1), ((0, 17, 32), 2), ((0, 7, 25, 32), 4)):
+            shared = PackedDocumentInfo(offsets)
+            for start in range(0, 32, 8):
+                info = PackedSequenceInfo(shared, start, start + 8)
+                self.assertEqual(plan.select(info, 12), chosen)
+                self.assertEqual(plan.select(info, 6), 1)
+        self.assertEqual(plan.select(PackedSequenceInfo((0, 64), 0, 16), 12), 1)
+        self.assertEqual(plan.select(None, 12), 1)
+        with self.assertRaises(ValueError):
+            DocumentExchange("sparse", packet_schedule=plan)
+        for entries in ((1, 2, 2), (1, 1, 13), (1, 1, False)):
+            with self.assertRaises(ValueError):
+                HeadPacketSchedule(12, 8, entries)
+        samples = {2: {1: [10.] * 4, 2: [10.] * 4, 4: [10.] * 4},
+                   4: {1: [10.] * 4, 2: [8.] * 4, 4: [7.99] * 4}}
+        self.assertEqual(HeadPacketSchedule.calibrate(12, 8, 6, samples).by_depth, (1, 1, 1, 2, 2, 1))
+        samples[4][2][0] = float("nan")
+        with self.assertRaises(ValueError):
+            HeadPacketSchedule.calibrate(12, 8, 6, samples)
 
     def test_neighbor_packets(self):
         """Feature: Unequal head packets on a real document cut.

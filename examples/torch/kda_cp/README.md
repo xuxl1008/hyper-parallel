@@ -9,7 +9,7 @@ Use the same settings on all participants. Bind once before the first forward.
 For a first comparison, use one state mesh spanning the entire HCCL world, eight consecutive
 ranks per host, no Ulysses split, physical batch one, 96 heads and K=V=128. Construct the
 layer with `state_cp_method="direct_rd"`. The following example assumes that global rank order
-matches sequence order. It uses one local group per host and HCCL batch P2P across groups.
+matches sequence order. It uses one local group per host and HCCL P2P across groups.
 
 ```python
 import torch
@@ -39,6 +39,27 @@ layer.bind_direct_rd(
 When the state mesh is a subset of the world, construct the ordered subgroups from the actual
 state mesh ranks. Create all groups in the same global order. Use a width that is a power of two
 and divides both the local head count and the state group size.
+
+Direct RD posts the receive and send independently before waiting for their handles.
+To opt into grouped submissions, pass `batch_p2p=True` on every rank when binding
+Direct RD. Validate both directions with the production rank map, message shapes and
+concurrent workloads before enabling it. A failed data check invalidates the run.
+Switch transport only at synchronized setup, never on a single rank during a scan.
+
+To check a flat group on the deployment stack, run the probe with the same rank
+ordering and post-Ulysses head count. Add `--batch-p2p` to check batched requests.
+
+```bash
+torchrun --standalone --nproc-per-node=8 examples/torch/kda_cp/check_direct_rd.py --heads 96
+```
+
+For a pre-bound state group, call `check_direct_rd(layer.state_cp, heads)` from
+the example once on every member after binding and before training. It checks both
+directions on dense and pruned routes, including different send and receive widths.
+The test requires at least two outer participants. It checks HCCL payloads,
+leaving subgroup transposes and KDA arithmetic to the model's numerical tests.
+Every member sees the group error count. A clean run covers only the tested
+configuration and workload. Repeat after changing placement, stack or concurrency.
 
 Each rank receives maps for its head shard. A map represents `x -> S + M @ x`. The local tree
 combines consecutive maps in order, doubling the covered distance at each step. A document
@@ -163,6 +184,29 @@ For a fixed packed run, call `layer.bind_document_exchange(policy="auto")` after
 - For `state_cp_method="allgather"`, keep one packet. With the default sparse
   transitions the group gathers one state per rank and sends a transition
   matrix only to consumers past an interior rank.
+
+For optional packet selection, leave `p2p_head_chunks=1`. Calibrate offline on the
+target mesh and pass the same table to each rank. The inputs below are paired
+forward and backward timings in milliseconds. Each sample is the slowest rank in
+one iteration. The numbers illustrate the API.
+
+```python
+from hyper_parallel.components.modules.attention.kimi_delta_attention.document_exchange import HeadPacketSchedule
+
+samples = {
+    2: {1: [42.1, 42.2, 42.1, 42.2], 2: [42.2, 42.3, 42.2, 42.2]},
+    3: {1: [43.3, 43.2, 43.2, 43.3], 2: [42.8, 42.7, 42.8, 42.7]},
+}
+schedule = HeadPacketSchedule.calibrate(heads=96, tokens=8192, ranks=4, samples=samples)
+layer.bind_document_exchange(packet_schedule=schedule)
+```
+
+Depth counts the maximum number of rank boundaries crossed by any one document.
+All ranks compute it from the same global offsets. Calibration uses the lower
+quartile of paired fractional savings, interpolating only between measurements
+of the same packet counts. It prefers fewer packets within the configured margin.
+Unbracketed depths and other local lengths use one packet. Recalibrate after
+changing topology, local head count, backend, or summary schedule.
 
 For an existing one-sided transport,
 use `layer.bind_onesided_p2p(transport, summary_mode="scan", document_endpoints="auto")`

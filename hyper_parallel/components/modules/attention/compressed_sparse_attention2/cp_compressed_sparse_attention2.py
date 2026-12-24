@@ -27,7 +27,8 @@ import torch.distributed._functional_collectives as funcol
 from hyper_parallel.components.quantization.quantizers.csa2 import CSA2CacheQuantizer
 from hyper_parallel.components.quantization.tensor.csa2_cache_tensor import CSA2CacheTensor
 from hyper_parallel.core.activation_memory.api import checkpoint_exclude_wrapper
-from hyper_parallel.core.activation_memory.recompute_state import is_recomputing
+from hyper_parallel.core.activation_memory.recompute_state import get_recompute_state, is_recomputing
+from hyper_parallel.core.activation_memory.reentrant_exclude import current_frame
 from hyper_parallel.distributed.context_parallel.batch_plan import CPBatchPlan
 from hyper_parallel.components.ops import DsaQueryLayout, dsa_indexer, ops
 from hyper_parallel.components.ops.impl.dsa.sparse_attention import DSA_COMPRESSED_BANKS
@@ -88,6 +89,46 @@ class _CPCompressor(CSA2Compressor):
 
 
 @dataclass
+class _BankReceipt:
+    """Keep only a single-use receipt between the two checkpoint exclusions."""
+
+    handle: Any
+    finish: Callable
+
+    def wait(self) -> torch.Tensor:
+        """Return the gathered or dispatched bank with its original autograd edge."""
+        return self.finish(self, False)
+
+    def wait_with_gradient(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Preserve the detached worker view and differentiable owner prefix separately."""
+        return self.finish(self, True)
+
+
+def _finish_bank(receipt: _BankReceipt, owner_prefix: bool) -> Any:
+    """Release the transport and its send buffers after the first forward."""
+    handle, receipt.handle = receipt.handle, None
+    return handle.wait_with_gradient() if owner_prefix else handle.wait()
+
+
+def _start_bank(launch: Callable, tensor: torch.Tensor, args: tuple) -> _BankReceipt:
+    """Start the transfer without bringing the subsequent projections into the exclusion."""
+    return _BankReceipt(launch(tensor, *args), checkpoint_exclude_wrapper(_finish_bank))
+
+
+def _launch_shared_bank(launch: Callable, tensor: torch.Tensor, *args: Any) -> Any:
+    """Reuse completed Full-layer banks within one non-reentrant checkpoint invocation."""
+    if isinstance(tensor, CSA2CacheTensor) or torch.compiler.is_compiling():
+        return launch(tensor, *args)
+    state = get_recompute_state()
+    if state is None or current_frame() is not None:
+        return launch(tensor, *args)
+    # Exclude packing as well as communication: index_select saves row addresses.
+    # The per-invocation FIFO matches launches; each receipt owns a separate wait.
+    start = state.get_resource(_start_bank, lambda: checkpoint_exclude_wrapper(_start_bank))
+    return start(launch, tensor, args)
+
+
+@dataclass
 class _MainAttentionWork:
     """Main KV submission and query work executed after the Index K submission."""
 
@@ -139,11 +180,12 @@ class _CPIndexer(CSA2Indexer):
             return launch_packed_bank_gather(key, counts, group, self.cp_context.size)
         if key_plan is not None:
             group = self.cp_context.mesh.get_group()
-            if self.balance_mode == "none":
-                return launch_differentiable_sequence_dispatch(key, 1, key_plan.dispatch, group)
-            return async_sequence_dispatch(key, 1, key_plan.dispatch, group, gradient=key_plan.gradient)
-        launch = self._launch_bank
-        return launch(key, 1) if block_plan is None else launch_compressed_bank(key, block_plan.counts, launch)
+            dispatch = (launch_differentiable_sequence_dispatch if self.balance_mode == "none"
+                        else partial(async_sequence_dispatch, gradient=key_plan.gradient))
+            return _launch_shared_bank(dispatch, key, 1, key_plan.dispatch, group)
+        if block_plan is None:
+            return _launch_shared_bank(self._launch_bank, key, 1)
+        return _launch_shared_bank(launch_compressed_bank, key, block_plan.counts, self._launch_bank)
 
     def _launch_bank(self, tensor: torch.Tensor, dim: int) -> Any:
         """Borrow the framework's differentiable asynchronous sequence gather."""
@@ -557,7 +599,7 @@ class CPCompressedSparseAttention2(_TPCompressedSparseAttention2):
         if compressed is not None:
             compressed = self._apply_main_kv_qat(compressed)
         launch_main = (None if compressed is None
-                       else partial(self._launch_compressed_bank, compressed, main_route, plan))
+                       else partial(_launch_shared_bank, self._launch_compressed_bank, compressed, main_route, plan))
         work = _MainAttentionWork(qr, cos, sin, launch_main) if self.is_index_source else None
         compressed_handle = launch_main() if work is None and launch_main is not None else None
         indexed = self._run_indexer(

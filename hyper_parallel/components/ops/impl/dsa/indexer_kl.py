@@ -674,7 +674,7 @@ def _cann_kl(
     x: torch.Tensor, index_key: torch.Tensor, merge_weight: torch.Tensor,
     attention_query: torch.Tensor, compressed_key: torch.Tensor, topk_indices: torch.Tensor,
     sinks: torch.Tensor, *, attention_scale: float, loss_coeff: float, query_chunk_size: int = 256,
-    reduce_sum: ReduceSum | None = None, layout: DsaQueryLayout | None = None,
+    reduce_sum: ReduceSum | None = None, layout: DsaQueryLayout | None = None, **training: Any,
 ) -> torch.Tensor:
     """Validate compressed selections and invoke the fused CANN KL adapter."""
     reason = _indexer_kl_input_error(x, index_key, topk_indices, layout, reduce_sum)
@@ -690,7 +690,16 @@ def _cann_kl(
     return sparse_lightning_indexer_kl_loss(
         x, index_key, merge_weight, attention_query.detach(), compressed_key.detach(),
         indices, sinks.detach(), attention_scale, loss_coeff, query_chunk_size, layout.compress_ratio, layout.segments,
+        **training,
     )
+
+
+def _training_indexer_kl(x, *args, **kwargs):
+    """Keep native autograd unchanged when the CANN adapter is not selected."""
+    implementation = _select_for_call(DSA_INDEXER_KL, device=x.device)
+    if implementation is _cann_kl:
+        kwargs["cache_teacher"] = True
+    return implementation(x, *args, **kwargs)
 
 
 def register_dsa_indexer_kl(registry: OpRegistry) -> None:

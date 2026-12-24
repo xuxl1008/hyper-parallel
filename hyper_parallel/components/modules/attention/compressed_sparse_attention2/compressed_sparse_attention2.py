@@ -28,6 +28,7 @@ from hyper_parallel.components.ops import (
     DsaQueryLayout, deepseek_sparse_attention_compressed_banks, dsa_indexer_kl,
 )
 from hyper_parallel.components.modules.common.rms_norm import RMSNorm
+from hyper_parallel.components.ops.impl.dsa.indexer_kl import _training_indexer_kl
 from hyper_parallel.components.quantization.quantizers.csa2 import CSA2CacheQuantizer
 from hyper_parallel.components.quantization.tensor.csa2_cache_tensor import CSA2CacheTensor
 from hyper_parallel.core.activation_memory.recompute_state import is_recomputing
@@ -299,6 +300,7 @@ class CompressedSparseAttention2Module(nn.Module):
         self.rope_head_dim = module.config.qk_rope_head_dim
         self.sliding_window = module.sliding_window
         self.scaling = module.scaling
+        self._training_kl = None
         # Children are adopted by identity; preserve their individual training modes.
         self.training = module.training
 
@@ -571,6 +573,10 @@ class CompressedSparseAttention2Module(nn.Module):
             )
         return indexer_output
 
+    def configure_kl_training(self, *, cache_teacher: bool = True) -> None:
+        """Opt into caching the detached CANN target inside each non-reentrant checkpoint."""
+        self._training_kl = _training_indexer_kl if cache_teacher else None
+
     def _apply_indexer_loss(
             self,
             indexer_output: Any | None,
@@ -607,7 +613,7 @@ class CompressedSparseAttention2Module(nn.Module):
                         (start, end, first - main_key_offset, last - main_key_offset, residual)
                         for start, end, first, last, residual in query_segments
                     )
-            indexer_loss = dsa_indexer_kl(
+            indexer_loss = (self._training_kl or dsa_indexer_kl)(
                 indexer_output.index_query,
                 index_key,
                 indexer_output.merge_weight,

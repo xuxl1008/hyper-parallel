@@ -26,6 +26,7 @@ from hyper_parallel.data.batching.runtime_input import (
     AttentionRuntime,
     IndexedBoundaryResolver,
     OnlineBoundaryResolver,
+    PackedAttentionRuntime,
     RuntimeInputAdapter,
 )
 from hyper_parallel.data.parallel.batch_parallel import broadcast_batch_mapping, flatten_packed_batch
@@ -304,6 +305,8 @@ class TextParallelBatch:
         )
         self.eod_mask_loss = eod_mask_loss or bool(self.data_config.get("eod_mask_loss", False))
         self._validate_attention_inputs(attention_mode, create_attention_mask)
+        if self.balance_cp_inputs:
+            self._validate_packed_cp_inputs(mesh_context, pp_shared_data, attention_mode, causal, sliding_window)
         self.cp_sharder = CPBatchSharder(self.parallel_context)
         self.tp_broadcaster = TPBatchBroadcaster(self.parallel_context, device)
 
@@ -339,6 +342,21 @@ class TextParallelBatch:
             return boundary_resolver
 
         raise ValueError(f"Unsupported batch source type: {source_type!r}")
+
+    @property
+    def balance_cp_inputs(self) -> bool:
+        """Whether this adapter changes token ownership before the model runs."""
+        return (isinstance(self.runtime_input_adapter, PackedAttentionRuntime)
+                and self.runtime_input_adapter.cp_load_balance != "none")
+
+    def _validate_packed_cp_inputs(self, mesh_context: Any, pp_shared_data: bool, attention_mode: str,
+                                   causal: bool, sliding_window: int | None) -> None:
+        """Reject token sharding when the surrounding parallel axes cannot preserve the layout."""
+        if (self.parallel_context.tp_world_size != 1 or self.parallel_context.cp_world_size < 2
+                or pp_shared_data or getattr(mesh_context, "pp_size", 1) != 1):
+            raise ValueError("Packed CP input balancing requires CP > 1, TP = PP = 1 and no shared pipeline data")
+        if attention_mode != "compressed" or not causal or sliding_window is not None:
+            raise ValueError("Packed CP input balancing requires compressed full causal attention")
 
     def _validate_attention_inputs(self, attention_mode: str, create_attention_mask: bool) -> None:
         """Require shifted labels and document isolation for prepared text records."""
@@ -389,11 +407,11 @@ class TextParallelBatch:
                 self.runtime_input_adapter.prepare_packed_batch(cp_input), cu_seq_lens,
                 reset_position_ids=self.reset_position_ids, labels_are_shifted=self.labels_are_shifted,
             )
-        cp_local_batch = self.cp_sharder.shard(cp_input)
-        parallel_batch = self.tp_broadcaster.broadcast(
-            cp_local_batch,
-            cu_seq_lens,
-        )
+        if self.balance_cp_inputs:
+            parallel_batch = self._balanced_text_batch(cp_input, cu_seq_lens)
+        else:
+            cp_local_batch = self.cp_sharder.shard(cp_input)
+            parallel_batch = self.tp_broadcaster.broadcast(cp_local_batch, cu_seq_lens)
         self._log_batch_flow(canonical_batch, parallel_batch)
 
         if "position_ids" not in parallel_batch:
@@ -411,6 +429,28 @@ class TextParallelBatch:
         )
 
         return model_inputs, loss_inputs
+
+    def _balanced_text_batch(self, batch: Mapping[str, Any], cu_seq_lens: torch.Tensor) -> dict[str, Any]:
+        """Shift in logical order, then select one rank's physical token and position rows."""
+        if batch.get("attention_mask") is not None:
+            raise ValueError("Packed CP input balancing does not accept an explicit attention mask")
+        boundaries = tuple(cu_seq_lens.tolist())
+        layout = self.runtime_input_adapter.build_cp_layout(
+            boundaries, self.parallel_context, self.device,
+        )
+        if not self.labels_are_shifted and "shift_labels" not in batch:
+            batch = flatten_packed_batch(
+                {**batch, "loss_mask": self._build_loss_mask(batch)}, cu_seq_lens,
+                reset_position_ids=self.reset_position_ids, labels_are_shifted=False, generate_position_ids=False,
+            )
+        local = self.cp_sharder.shard(batch, layout=layout)
+        if "position_ids" not in local:
+            local["position_ids"] = layout.position_ids(self.reset_position_ids)
+        # PackedAttentionRuntime reads the host tuple. Avoid a device round trip for offsets.
+        result = self.tp_broadcaster.broadcast(local)
+        result["cu_seq_lens"] = cu_seq_lens
+        result["packed_cp_layout"] = layout
+        return result
 
     def _build_runtime_inputs(
             self,
@@ -485,11 +525,21 @@ class TextParallelBatch:
     ) -> Any:
         """Resolve global leading-zero cumulative sequence boundaries."""
         if canonical_batch is None:
-            cu_seq_lens = None
-        else:
-            cu_seq_lens = self.boundary_resolver.resolve(canonical_batch)
-
-        return cu_seq_lens
+            return None
+        if self.balance_cp_inputs:
+            # Validate before an adapter can cast fractional offsets or infer boundaries from EOD.
+            ids = canonical_batch["input_ids"]
+            if ids.ndim != 2 or ids.shape[0] != 1:
+                raise ValueError("Packed CP input balancing requires MBS=1")
+            offsets = canonical_batch.get("cu_seq_lens")
+            if not isinstance(offsets, torch.Tensor) or offsets.dtype not in (torch.int32, torch.int64):
+                raise ValueError("Packed CP input balancing requires explicit integer global cu_seq_lens")
+            if offsets.ndim == 1:
+                offsets = offsets.unsqueeze(0)
+            if offsets.ndim != 2 or offsets.shape[0] != 1:
+                raise ValueError("Packed CP requires one global cu_seq_lens vector")
+            return IndexedBoundaryResolver(None).resolve({"input_ids": ids, "cu_seq_lens": offsets})
+        return self.boundary_resolver.resolve(canonical_batch)
 
     def _build_local_position_ids(
             self,

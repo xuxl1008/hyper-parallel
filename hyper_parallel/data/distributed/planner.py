@@ -28,7 +28,7 @@ from hyper_parallel.data.distributed.balancing_algorithm import (
     LPTBalancingAlgorithm,
     resolve_balancing_algorithm,
 )
-from hyper_parallel.data.distributed.cost_model import CostModel, resolve_cost_model
+from hyper_parallel.data.distributed.cost_model import CostModel, PackedCausalAttentionCostModel, resolve_cost_model
 from hyper_parallel.data.distributed.schema import (
     DistributedPackingPlan,
     OversizedPolicy,
@@ -178,14 +178,20 @@ class DynamicPackingPlanner:
         ):
             # Custom assign implementations keep the existing policy contract.
             assignment_options["objective_group_size"] = self.data_parallel_size
-        candidate_keys = self.balancing_algorithm.assign(
-            samples,
-            reference_bins=reference_bins,
-            constraints=self._constraints,
-            data_parallel_size=target_slot_count,
-            local_batch_size=self.local_batch_size,
-            **assignment_options,
-        )
+        intact = self._can_order_intact_packs(samples, target_slot_count)
+        if intact:
+            # Each full record owns a slot. Grouping the highest costs in the same
+            # round minimizes the sum of maxima for equally sized rounds.
+            candidate_keys = tuple((item.key,) for item in sorted(samples, key=lambda item: (-item.cost.llm, item.key)))
+        else:
+            candidate_keys = self.balancing_algorithm.assign(
+                samples,
+                reference_bins=reference_bins,
+                constraints=self._constraints,
+                data_parallel_size=target_slot_count,
+                local_batch_size=self.local_batch_size,
+                **assignment_options,
+            )
         trusted_assignment = (
             isinstance(self.balancing_algorithm, LPTBalancingAlgorithm)
             and type(self.balancing_algorithm).assign is LPTBalancingAlgorithm.assign
@@ -195,7 +201,7 @@ class DynamicPackingPlanner:
             candidate_keys, samples_by_key, target_slot_count=target_slot_count, audit=audit_candidate,
         )
         if (
-                self.data_parallel_size < target_slot_count and self.local_batch_size == 1
+                not intact and self.data_parallel_size < target_slot_count and self.local_batch_size == 1
                 and isinstance(self.balancing_algorithm, LPTBalancingAlgorithm)
         ):
             # Validate assignments before scheduling so a feasible reference
@@ -265,6 +271,18 @@ class DynamicPackingPlanner:
             raise ValueError("target_slot_count must be a positive integer multiple of data_parallel_size.")
         return target_slot_count
 
+    def _can_order_intact_packs(self, samples: Sequence[SampleMetadata], slots: int) -> bool:
+        """Only bypass assignment for the opt-in text policy and the standard makespan objective."""
+        # Subclasses may override cost or placement. Preserve their assignment contract.
+        cost_type, policy_type = type(self.cost_model), type(self.balancing_algorithm)
+        return (
+            cost_type is PackedCausalAttentionCostModel
+            and policy_type is FeasibleLPTBalancingAlgorithm
+            and self.balancing_algorithm.objective_name == "makespan"
+            and self.data_parallel_size < slots and self.local_batch_size == 1
+            and not self._constraints.packing_budgets and len(samples) == slots
+        )
+
     @staticmethod
     def _schedule_window_bins(
             local_batches: tuple[tuple[PackingBinPlan, ...], ...],
@@ -286,6 +304,8 @@ class DynamicPackingPlanner:
         for item in samples:
             if not isinstance(item.key, SampleKey):
                 raise ValueError("Planner samples must have a SampleKey.")
+            if isinstance(self.cost_model, PackedCausalAttentionCostModel) and item.pack_tokens != self.seq_len:
+                raise ValueError("PackedCausalAttentionCostModel requires full records with pack_tokens == seq_len.")
             cost = self.cost_model(item)
             if not isinstance(cost, WorkloadCost):
                 raise ValueError(f"cost_model must return WorkloadCost for sample {item.key}, but got {type(cost)}.")

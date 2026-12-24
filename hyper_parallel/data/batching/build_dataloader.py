@@ -48,9 +48,11 @@ from hyper_parallel.data.distributed import (
     CostModel,
     DistributedDataLoader,
     DistributedDatasetConfig,
+    PackedCausalAttentionCostModel,
     SampleMetadata,
     TensorFieldSpec,
     build_distributed_dataloader,
+    packed_causal_text_metadata,
 )
 
 logger = get_dataset_logger(__name__)
@@ -248,6 +250,18 @@ def _trainer_model_batch_spec(target: Any, collate_fn: Any, data_config: Mapping
     return None
 
 
+def _resolve_native_metadata_fn(config: DistributedDatasetConfig, policy: CostModel | None,
+                                metadata_fn: Callable[[Any], SampleMetadata] | None
+                                ) -> Callable[[Any], SampleMetadata] | None:
+    """Select the full-record scorer only for unrepacked online data."""
+    packed_cost = isinstance(policy, PackedCausalAttentionCostModel)
+    if packed_cost and config.repack_sequences:
+        raise ValueError("PackedCausalAttentionCostModel requires repack_sequences=False")
+    if config.metadata_mode or metadata_fn is not None:
+        return metadata_fn
+    return packed_causal_text_metadata if packed_cost else _native_text_metadata
+
+
 def _build_native_sampler_loader(
         dataset: Any,
         batch_sampler: Any,
@@ -294,15 +308,12 @@ def _build_native_sampler_loader(
     if device_type != "cpu":
         communication_device = torch.device(device_type, getattr(torch, device_type).current_device())
 
-    effective_metadata_fn = metadata_fn
-
-    if not config.metadata_mode and effective_metadata_fn is None:
-        effective_metadata_fn = _native_text_metadata
+    effective_cost_model = _resolve_policy(dataloader_target, "cost_model", cost_model, model_config)
+    effective_metadata_fn = _resolve_native_metadata_fn(config, effective_cost_model, metadata_fn)
 
     if isinstance(collate_fn, TextPackingCollator) and not collate_fn.independent_rows:
         collate_fn = replace(collate_fn, independent_rows=True)
 
-    effective_cost_model = _resolve_policy(dataloader_target, "cost_model", cost_model, model_config)
     return build_distributed_dataloader(
         dataset, mesh_context.device_mesh, config,
         batch_sampler=batch_sampler, metadata_fn=effective_metadata_fn,

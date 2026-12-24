@@ -72,6 +72,98 @@ interpretation when shape alone is ambiguous:
 The shared attention interface still treats two-dimensional masks as padding;
 GQA normalizes visibility masks at its own boundary.
 
+## Packed input balancing for KV AllGather and Ulysses
+
+The [Qwen3 training example](../../../../../examples/training_demo/qwen3/train_packed_cp.yaml)
+uses a single packed row per microbatch, full causal attention without dropout,
+TP=PP=1 and `kv_cp_size=accelerator.cp_size`. Supply explicit global offsets and
+pre-shifted labels. The total token count must divide evenly across CP ranks.
+Keep every record full and preserve the dataset's ignored targets. A -100
+target can belong to a real input token.
+
+Set the policy on the batch adapter. The example uses a smaller block for
+its 1024-token smoke run. For longer contexts, a starting configuration is
+
+```yaml
+dataloader:
+  get_batch:
+    _target_: hyper_parallel.data.batching.TextParallelBatch
+    source_type: packed_text
+    attention_mode: compressed
+    reset_position_ids: true
+    runtime_input_adapter:
+      _target_: hyper_parallel.data.batching.runtime_input.PackedAttentionRuntime
+      cp_load_balance: hybrid
+      block_size: 2048
+```
+
+- `none` (default) keeps the contiguous fast path. Omit the block and threshold.
+- `zigzag` pairs mirrored chunks per document and evenly distributes the leading
+  remainders. Omit the block and threshold.
+- `greedy` assigns equal-width blocks by causal work and divides the final
+  incomplete round into equal real row counts. The default block has 2048 rows.
+- `hybrid` pairs documents of at least `zigzag_min_length` tokens and sends the
+  unpaired rows to the same greedy pool. The default cutoff is twice the
+  product of the KV degree and block size. A pair needs at least two rows per KV group.
+- `adaptive` is an experimental packed causal GQA mode. It starts with the
+  default hybrid threshold and may halve the block width if the heaviest
+  residual document tail exceeds one worker's average causal work. It builds
+  at most one additional plan. The finer plan must lower the peak pair count,
+  stay within a materialized row limit and limit the increase in segment count.
+  These limits do not guarantee a device memory budget or a speedup. Omit
+  `zigzag_min_length` in this mode.
+
+For mixed CP, set the same `ulysses_cp_size` on the runtime adapter and every
+GQA module. For example, with `accelerator.cp_size: 8`, set `ulysses_cp_size: 2`
+on both and `kv_cp_size: 4` on GQA. The planner assigns four logical query
+groups, then divides each group into two adjacent physical input strips.
+The Ulysses exchange restores group query order for each head shard. The Q head
+count must divide evenly by U. The KV replication rule above still applies.
+Packed balancing assumes
+adjacent Ulysses peers in [KV, Ulysses] order and does not support Ring CP.
+With pure Ulysses, each head shard already holds the full packed sequence.
+Prefer `cp_load_balance: none` there to skip planning.
+
+Each rank selects aligned rows before embedding. Hidden states, local RoPE
+tables, targets and residuals retain this order through every layer. Each
+layer with a KV degree above one gathers K and V and uses the batch's shared indices to assemble the
+document prefixes for a single causal TND call. The same prefix may occur
+more than once. Backward sums those contributions before ReduceScatter.
+With deterministic NPU training, unique addresses allow direct indexed writes.
+For up to eight extra prefixes per rank, the backward pass first sums shared
+rows in document order in FP32. More fragmented plans retain the native
+index selection backward. This optimization leaves forward KV materialization
+unchanged.
+For a fixed mesh, the full KV gather volume is unchanged. With pure KV
+AllGather and fused QKV, `cp_comm_overlap`
+allows the local Q normalization and RoPE to run during the gathers.
+
+The optional `PackedCausalAttentionCostModel` scores each pack by summing
+`length * (length + 1) / 2` over its independent documents. Set
+`repack_sequences: false` to keep each record intact. Within an accumulation
+window, the planner groups packs of similar cost in the same DP round.
+For DP=2, costs [36, 12, 29, 20] become [36, 29, 20, 12]. The sum of
+round maxima falls from 65 to 56. This proxy omits communication, I/O
+and kernel efficiency. A single round has no opportunity for regrouping.
+The [distributed loader guide](../../../../data/distributed/README.md)
+describes metadata-only planning and online exchange.
+
+The two controls are independent.
+
+- For CP alone, omit both `dataloader.cost_model` and `dataloader.load_balance`.
+- For DP alone, keep the loader options, set `cp_load_balance: none` and
+  omit `block_size` and `zigzag_min_length`. This keeps the original CP
+  input order. Use the model's normal batch adapter for other attention families.
+
+Use eager execution and a model whose other layers preserve token order.
+The recipe uses the registered packed NPU backend to keep HF from building
+a dense mask. Before sharding inputs, TextTrainer checks every decoder
+attention layer for the same packed layout and CP mesh. Mixed attention
+stacks, Ring, and unadapted modules must keep their original input order.
+Call `PackedAttentionRuntime.validate_model(model, parallel_context)` when
+using the batch adapter outside TextTrainer. Custom layers that mix tokens
+must also be checked by the caller.
+
 ## Supported layouts
 
 The CP mesh rank order is `[ring, kv, ulysses]`, with Ulysses ranks adjacent.

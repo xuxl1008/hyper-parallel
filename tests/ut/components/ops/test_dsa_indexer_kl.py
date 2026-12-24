@@ -75,3 +75,30 @@ class TestDsaIndexerKlPrecision(unittest.TestCase):
             for case in precision_cases("dsa_indexer_kl", dtype):
                 with self.subTest(dtype=dtype, variant=case.variant, case=case.name):
                     check_case(case)
+
+    def test_gradient_only_skips_scalar_but_preserves_seed(self) -> None:
+        """Request the fused VJP without running the expensive diagnostic scalar."""
+        student = tuple(torch.ones(2, 1, 1) for _ in range(3))
+        teacher = torch.zeros(2, 1, 1)
+        stats = torch.zeros(1, 2, 1)
+        ids = torch.zeros(2, 1, 1, dtype=torch.int32)
+
+        def fused(q, k, weight, *_args):
+            return q.sum() * 2 + k.sum() * 3 + weight.sum() * 5
+
+        with patch.object(implementation, "_select_for_call", return_value=implementation._cann_packed_kl), \
+                patch.object(implementation, "fused_packed_kl", side_effect=fused), \
+                patch.object(implementation, "_native_packed_kl") as scalar:
+            gradients = implementation.dsa_indexer_kl_packed_grad(
+                *student, teacher, teacher, ids, stats, stats, teacher, teacher, (2,), (2,), 1., 1., torch.tensor(0.5),
+            )
+            inputs = tuple(t.requires_grad_() for t in student)
+            edge = implementation.dsa_indexer_kl_packed_edge(
+                *inputs, teacher, teacher, ids, stats, stats, teacher, teacher, (2,), (2,), 1., 1.,
+            )
+            eager = torch.autograd.grad(edge, inputs, torch.tensor(0.5))
+            for grad, reference in zip(eager, gradients):
+                torch.testing.assert_close(grad, reference, rtol=0, atol=0)
+            scalar.assert_not_called()
+        for grad, expected in zip(gradients, (1., 1.5, 2.5)):
+            torch.testing.assert_close(grad, torch.full_like(teacher, expected))

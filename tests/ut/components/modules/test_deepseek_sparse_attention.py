@@ -19,7 +19,10 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
+from torch.utils.checkpoint import DefaultDeviceType
 
+from hyper_parallel.components import ops
+from hyper_parallel.components.losses.aux_loss import aux_loss_scale_context
 from hyper_parallel.components.modules.attention.deepseek_sparse_attention import (
     CPDeepseekSparseAttentionModule,
     DeepseekSparseAttention,
@@ -34,7 +37,13 @@ from hyper_parallel.components.modules.attention.deepseek_sparse_attention.deeps
     SparseAttentionInputs, SparseAttentionSequenceMetadata, cumulative_length_tensors,
     _apply_index_query_rope, _apply_index_rope,
 )
+from hyper_parallel.components.modules.attention.deepseek_sparse_attention import cp_kl_overlap
+from hyper_parallel.components.modules.attention.deepseek_sparse_attention.deferred_kl import capture_dsa_kl
 from hyper_parallel.components.modules.module_family import FamilyRequest, build_family
+from hyper_parallel.core.activation_memory.api import checkpoint
+from hyper_parallel.distributed.context_parallel.batch_plan import (
+    CPBatchPlanConfig, PackedDocumentPlan, packed_document_plan, prepare_cp_batch,
+)
 from hyper_parallel.distributed.module_binding import ParallelBinding
 from hyper_parallel.models.module_build import prepare_model_components
 
@@ -88,6 +97,8 @@ class TestDeepseekSparseAttention(unittest.TestCase):
     def setUp(self) -> None:
         """Keep parameter initialization deterministic and preserve the caller RNG."""
         self.addCleanup(torch.set_rng_state, torch.get_rng_state())
+        self.addCleanup(DefaultDeviceType.set_device_type, DefaultDeviceType.get_device_type())
+        DefaultDeviceType.set_device_type("cpu")
         torch.manual_seed(7)
 
     def test_native_config_selects_local_and_cp_members(self) -> None:
@@ -458,6 +469,129 @@ class TestDeepseekSparseAttention(unittest.TestCase):
                     actual = _apply_index_query_rope(operand, embeddings, 4, interleaved)
                     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
+    @staticmethod
+    def _attach_kl(module, student, teacher, output):
+        """Attach a two-token loss with both causal and invalid slots."""
+        stats = (torch.zeros(1, 2, 1), torch.ones(1, 2, 1))
+        indices = torch.tensor([[[0, -1]], [[0, 1]]], dtype=torch.int32)
+        return module._apply_auxiliary_loss(
+            output, student, (teacher,) * 4, indices, stats, (2,), (2,), aux_loss_coefficient=0.25,
+        )
+
+    def test_skip_unobserved_aux_edge(self) -> None:
+        """An explicit request for a metric always keeps the stable forward loss."""
+        module = DeepseekSparseAttention(config=_config(), skip_unlogged_kl=True)
+        student = tuple(torch.randn(*shape, requires_grad=True) for shape in ((2, 1, 4), (2, 1, 4), (2, 1)))
+        teacher = torch.randn(1, 2, 1, 4)
+        with patch.object(ops, "dsa_indexer_kl_packed_edge", wraps=ops.dsa_indexer_kl_packed_edge) as edge:
+            self._attach_kl(module, student, teacher, torch.ones(2)).sum().backward()
+            expected = tuple(t.grad.clone() for t in student)
+            for value in student:
+                value.grad = None
+            with capture_dsa_kl() as records:
+                self._attach_kl(module, student, teacher, torch.ones(2)).sum().backward()
+            edge.assert_called_once()
+            self.assertTrue(torch.isfinite(records[0].value))
+            for value, grad in zip(student, expected):
+                torch.testing.assert_close(value.grad, grad, rtol=0, atol=0)
+
+    def test_checkpoint_defers_kl_per_microbatch(self) -> None:
+        """Out-of-order backwards must fill the right metrics and preserve the auxiliary gradient scale."""
+        module = DeepseekSparseAttention(config=_config(), indexer_kl_backward=True, layer_idx=2)
+        teacher = torch.randn(1, 2, 1, 4, requires_grad=True)
+
+        def attach(iq, ik, weight, output):
+            return self._attach_kl(module, (iq, ik, weight), teacher, output)
+
+        batches = [
+            [torch.rand(*shape, requires_grad=True) for shape in ((2, 1, 4), (2, 1, 4), (2, 1), (2,))]
+            for _ in range(2)
+        ]
+        with aux_loss_scale_context(3.), capture_dsa_kl() as reference:
+            for batch in batches:
+                attach(*batch).sum().backward()
+        expected = [[tensor.grad for tensor in batch] for batch in batches]
+        for batch in batches:
+            for tensor in batch:
+                tensor.grad = None
+        with patch.object(ops, "dsa_indexer_kl_packed", wraps=ops.dsa_indexer_kl_packed) as kernel, \
+                aux_loss_scale_context(3.), capture_dsa_kl() as records:
+            results = [checkpoint(attach, *batch, use_reentrant=False) for batch in batches]
+            kernel.assert_not_called()
+            self.assertEqual([(r.layer, r.rows, r.value) for r in records], [(2, 2, None)] * 2)
+            for index in (1, 0):
+                results[index].sum().backward()
+                torch.testing.assert_close(records[index].value, reference[index].value, rtol=0, atol=0)
+                self.assertFalse(records[index].value.requires_grad)
+                for tensor, grad in zip(batches[index], expected[index]):
+                    torch.testing.assert_close(tensor.grad, grad, rtol=0, atol=0)
+            self.assertEqual(len(records), 2)
+            self.assertEqual(kernel.call_count, 2)
+            self.assertIsNone(teacher.grad)
+
+    def test_native_packed_kl_checkpoint_matches_one_update(self) -> None:
+        """Compare real native packed attention, all gradients and one optimizer update."""
+        config = _config()
+        config.index_topk = 4
+        config.dsa_loss_coeff = 0.1
+        inputs = torch.randn(1, 7, 16)
+        module = DeepseekSparseAttention(config=config, layer_idx=0, exclude_indexer_recompute=True)
+        candidate = DeepseekSparseAttention(
+            config=config, layer_idx=0, exclude_indexer_recompute=True, indexer_kl_backward=True,
+        )
+        candidate.load_state_dict(module.state_dict(), strict=True)
+        results = []
+        for model in (module, candidate):
+            value = inputs.clone().requires_grad_()
+            with capture_dsa_kl() as records:
+                output = checkpoint(model, value, actual_seq_len=(3, 7), use_reentrant=False)[0]
+                self.assertEqual(records[0].value is None, model.indexer_kl_backward)
+            output.square().mean().backward()
+            self.assertEqual(len(records), 1)
+            gradients = {name: param.grad for name, param in model.named_parameters()}
+            self.assertTrue(any(grad is not None and grad.count_nonzero() for name, grad in gradients.items()
+                                if "indexer" in name))
+            torch.optim.SGD(model.parameters(), lr=0.01, foreach=False).step()
+            results.append((output, records[0].value, value.grad, gradients, model.state_dict()))
+        torch.testing.assert_close(results[1], results[0], rtol=0, atol=0)
+
+    def test_deferred_kl_keeps_ordinary_and_reentrant_forward(self) -> None:
+        """No checkpoint, reentrant, disabled, shared, evaluation and TP calls retain eager loss values."""
+        with self.assertRaisesRegex(ValueError, "indexer_kl_backward"):
+            DeepseekSparseAttention(config=_config(), indexer_kl_backward=1)
+        module = DeepseekSparseAttention(config=_config(), indexer_kl_backward=True)
+        student = (torch.rand(2, 1, 4, requires_grad=True), torch.rand(2, 1, 4, requires_grad=True),
+                   torch.rand(2, 1, requires_grad=True))
+        teacher = torch.randn(1, 2, 1, 4)
+        output = torch.ones(2, requires_grad=True)
+
+        def attach(value):
+            return self._attach_kl(module, student, teacher, value)
+
+        with self.assertRaisesRegex(RuntimeError, "interrupted"), capture_dsa_kl() as stale:
+            attach(output)
+            raise RuntimeError("interrupted")
+        attach(output)
+        self.assertEqual(len(stale), 1)
+        with capture_dsa_kl() as records:
+            attach(output)
+            checkpoint(attach, output, use_reentrant=True).sum().backward()
+            module.indexer_kl_backward = False
+            checkpoint(attach, output, use_reentrant=False).sum().backward()
+            module.indexer_kl_backward = True
+            module.eval()
+            checkpoint(attach, output, use_reentrant=False).sum().backward()
+            module.train()
+            module._index_share_leader = 0
+            checkpoint(attach, output, use_reentrant=False).sum().backward()
+            module._index_share_leader = None
+            module._tp_size = 2
+            with patch.object(module, "gather_teacher_heads", side_effect=lambda *args, **kw: args):
+                checkpoint(attach, output, use_reentrant=False).sum().backward()
+            self.assertEqual(len(records), 6)
+            for record in records:
+                torch.testing.assert_close(record.value, stale[0].value, rtol=0, atol=0)
+
     def test_deferred_cp_preserves_common_routing_options(self) -> None:
         """Feature: Shared planner options through module-family promotion.
 
@@ -467,6 +601,7 @@ class TestDeepseekSparseAttention(unittest.TestCase):
         options = {
             "kv_cp_size": 2, "indexer_load_balance": "hybrid", "indexer_balance_block_size": 16,
             "indexer_zigzag_min_length": 32, "exclude_indexer_recompute": True,
+            "indexer_kl_backward": True,
             "main_kv_comm": "all_to_all_v", "index_k_comm": "all_to_all_v",
         }
         source = DeepseekSparseAttention(config=_config(), **options)
@@ -506,6 +641,236 @@ class TestDeepseekSparseAttention(unittest.TestCase):
 class TestPackedDSAInvocation(unittest.TestCase):
     """Keep cached lengths and overlap control valid across invocations."""
 
+    def test_stage_index_key_before_main_and_worker_before_q_up(self) -> None:
+        """Check launch order, projection equality and cleanup on early exit."""
+        module = DeepseekSparseAttention(
+            config=_config(), context={"cp_size": 2}, kv_cp_size=2, indexer_load_balance="greedy",
+            cp_comm_overlap=True, early_index_k=True, defer_q_absorption=True,
+        )
+        plan = SimpleNamespace(worker_route=object(), index_key=None)
+        meta = SimpleNamespace(batch_plan=SimpleNamespace(for_ratio=lambda _: plan))
+        x = torch.randn(1, 8, 16)
+        reference = module._project_local_inputs(x, None, use_dense=False, defer_index_query=True,
+                                                 defer_absorption=True)
+        inputs = module.prepare_attention_inputs(x, None, meta, use_dense=False)
+        events = []
+        pending, transfer = Mock(), Mock()
+        tx = SimpleNamespace(transfers=(transfer,))
+        hooks = [layer.register_forward_pre_hook(lambda *_, tag=name: events.append(tag))
+                 for layer, name in ((module.linear_qkv, "latent"), (module.q_b_proj, "main_q"))]
+        for hook in hooks:
+            self.addCleanup(hook.remove)
+        with patch.object(module, "_launch_index_bank", side_effect=lambda _: events.append("key") or pending), \
+                patch.object(module, "_launch_worker_inputs", side_effect=lambda _: events.append("worker") or tx):
+            staged = module._launch_staged_inputs(inputs, True, False)[0]
+            self.assertEqual(events, ["key", "latent", "worker", "main_q"])
+            torch.testing.assert_close((staged.query_residual, staged.index_states, staged.attention_states),
+                                       reference, rtol=0, atol=0)
+            with patch.object(module, "_project_main", side_effect=RuntimeError("projection stopped")):
+                with self.assertRaisesRegex(RuntimeError, "projection stopped"):
+                    module._launch_staged_inputs(inputs, True, False)
+            pending.wait.assert_called_once()
+            transfer.work.wait.assert_called_once()
+
+    def test_early_worker_input_order_and_replay(self) -> None:
+        """Keep projection order across replay and drain worker sends even before K exists."""
+        module = DeepseekSparseAttention(
+            config=_config(), context={"cp_size": 2}, kv_cp_size=2, indexer_load_balance="greedy",
+            cp_comm_overlap=True, early_worker_inputs=True, defer_q_absorption=True,
+        )
+        plan = SimpleNamespace(worker_route=object(), index_key=None)
+        meta = SimpleNamespace(batch_plan=SimpleNamespace(for_ratio=lambda _: plan))
+        hidden = torch.randn(1, 8, 16)
+        inputs = module.prepare_attention_inputs(hidden, None, meta, use_dense=False)
+        events = []
+        transfer = Mock()
+        worker = SimpleNamespace(transfers=(transfer,))
+        mark = module.indexer.wk.register_forward_pre_hook(lambda *_: events.append("project_k"))
+        self.addCleanup(mark.remove)
+        with patch.object(module, "_launch_worker_inputs", side_effect=lambda _: events.append("worker") or worker), \
+                patch.object(module, "_launch_index_bank", side_effect=lambda _: events.append("key") or Mock()):
+            original = module._launch_staged_inputs(inputs, True, False)[0]
+            self.assertEqual(events, ["worker", "project_k", "key"])
+            events.clear()
+            replay, exchange, _ = module._launch_staged_inputs(inputs, True, True)
+            self.assertIsNone(exchange)
+            self.assertEqual(events, ["project_k", "key"])
+            torch.testing.assert_close(replay.index_states, original.index_states, rtol=0, atol=0)
+            torch.testing.assert_close(replay.attention_states, original.attention_states, rtol=0, atol=0)
+            with patch.object(module, "_project_index_key", side_effect=RuntimeError("stopped before K")):
+                with self.assertRaisesRegex(RuntimeError, "stopped before K"):
+                    module._launch_staged_inputs(inputs, True, False)
+        transfer.work.wait.assert_called_once_with()
+
+    def test_compact_topk_uses_global_document_bound(self) -> None:
+        """A long document on another rank forces every peer back to the original width."""
+        module = DeepseekSparseAttention(
+            config=_config(), context={"cp_size": 2}, kv_cp_size=2, indexer_load_balance="greedy",
+            cp_comm_overlap=True, compact_topk=True,
+        )
+        query, key, weights = torch.randn(1, 2, 2, 4), torch.randn(1, 2, 1, 4), torch.ones(1, 2, 2)
+        plan = SimpleNamespace(index_key=None, worker_route=object(), main_route=None)
+        for lengths, expected in (((1, 65535), True), ((2, 65536), False)):
+            with self.subTest(lengths=lengths):
+                batch = SimpleNamespace(lengths=lengths, for_ratio=lambda _: plan)
+                inputs = SparseAttentionInputs(
+                    (query, key, weights), (query, key, query, key), SimpleNamespace(batch_plan=batch), False,
+                )
+                with patch.object(module, "_launch_worker_inputs", return_value=Mock()), \
+                        patch.object(module, "_launch_index_bank", return_value=Mock()), \
+                        patch.object(module, "_launch_main_banks", return_value=Mock(wait=lambda: (key, key))), \
+                        patch.object(module, "_consume_index_bank", return_value=(key, key)), \
+                        patch.object(module, "_prepare_worker_queries", return_value=(query, weights)), \
+                        patch.object(module, "_select_worker_queries", return_value=Mock()) as select:
+                    module.exchange_attention(inputs)
+                self.assertIs(select.call_args.args[-1], expected)
+
+    def test_absorption_reverse_matches_bmm(self) -> None:
+        """Keep sliced key-up weight and query gradients exact on strided inputs."""
+        module = DeepseekSparseAttention(config=_config())
+        q = torch.randn(1, 7, 2, 8, requires_grad=True)[..., :4]
+        weight = module._absorption_weight(2)
+        output = torch.bmm(q.squeeze(0).transpose(0, 1), weight).transpose(0, 1).unsqueeze(0)
+        grad = torch.randn_like(output)
+        expected = torch.autograd.grad(output, (q, weight), grad)
+        torch.testing.assert_close(cp_kl_overlap._absorption_backward(q, weight, grad), expected, atol=0, rtol=0)
+
+    def test_deferred_absorption_waits_for_no_bank(self) -> None:
+        """Verify the actual BMM follows launches and precedes the first worker wait."""
+        module = DeepseekSparseAttention(
+            config=_config(), context={"cp_size": 2}, kv_cp_size=2, indexer_load_balance="greedy",
+            cp_comm_overlap=True, defer_q_absorption=True,
+        )
+        plan = SimpleNamespace(worker_route=object(), index_key=None)
+        meta = SimpleNamespace(batch_plan=SimpleNamespace(for_ratio=lambda _: plan))
+        x = torch.randn(1, 2, 16)
+        inputs = module.prepare_attention_inputs(x, None, meta, use_dense=False)
+        self.assertTrue(inputs.pending_absorption)
+        expected = module._absorb_query(inputs.attention_states[0])
+        events = []
+        pending = SimpleNamespace(wait=lambda: inputs.attention_states[1::2])
+        index = inputs.index_states[1]
+        absorb = module._absorb_query
+        with patch.object(module, "_launch_worker_inputs", return_value=object()), \
+                patch.object(module, "_launch_index_bank", side_effect=lambda _: events.append("index")), \
+                patch.object(module, "_launch_main_banks", side_effect=lambda _: events.append("main") or pending), \
+                patch.object(module, "_absorb_query", side_effect=lambda x: events.append("absorb") or absorb(x)), \
+                patch.object(module, "_prepare_worker_queries", side_effect=lambda *_: events.append("worker")), \
+                patch.object(module, "_consume_index_bank", return_value=(index, index)), \
+                patch.object(module, "_select_worker_queries", return_value=Mock()):
+            result = module.exchange_attention(inputs)
+        self.assertEqual(events, ["index", "main", "absorb", "worker"])
+        torch.testing.assert_close(result.attention_states[0], expected)
+
+    def test_deferred_absorption_drains_posted_requests_on_replay_stop(self) -> None:
+        """A stop inside the projection leaves neither an input nor a bank outstanding."""
+        module = DeepseekSparseAttention(
+            config=_config(), context={"cp_size": 2}, kv_cp_size=2, indexer_load_balance="greedy",
+            cp_comm_overlap=True, defer_q_absorption=True,
+        )
+        plan = SimpleNamespace(worker_route=object(), index_key=None)
+        meta = SimpleNamespace(batch_plan=SimpleNamespace(for_ratio=lambda _: plan))
+        inputs = module.prepare_attention_inputs(torch.randn(1, 2, 16), None, meta, use_dense=False)
+        worker = SimpleNamespace(transfers=(SimpleNamespace(work=Mock()),))
+        index = Mock()
+        main = SimpleNamespace(receipts=(Mock(), Mock()))
+        with patch.object(module, "_launch_worker_inputs", return_value=worker), \
+                patch.object(module, "_launch_index_bank", return_value=index), \
+                patch.object(module, "_launch_main_banks", return_value=main), \
+                patch.object(module, "_absorb_query", side_effect=RuntimeError("stop")):
+            with self.assertRaisesRegex(RuntimeError, "stop"):
+                module.exchange_attention(inputs)
+        for receipt in (worker.transfers[0].work, index, *main.receipts):
+            receipt.wait.assert_called_once()
+
+    def test_overlap_drains_both_transfers_on_kl_failure(self) -> None:
+        """A KL exception must not leave an inverse operation waiting for another graph node."""
+        route = SimpleNamespace(local_output_start=1, local_length=2, input_splits=(1, 0), output_splits=(1, 0))
+        events = []
+
+        def submit(*_args, **_kwargs):
+            events.append("launch")
+            return SimpleNamespace(wait=lambda: events.append("wait"))
+
+        def fail(*_args):
+            events.append("kl")
+            raise RuntimeError("KL failed")
+
+        ctx = SimpleNamespace(saved_tensors=(torch.zeros(1, 3, 1, 2),) * 13, route=route, group=None,
+                              kl_args=(None, None, 1., 1., None))
+        with patch.object(cp_kl_overlap.dist, "all_to_all_single", side_effect=submit), \
+                patch.object(ops, "deepseek_sparse_attention_absorbed_grad", return_value=ctx.saved_tensors[:4]), \
+                patch.object(cp_kl_overlap, "student_gradients", side_effect=fail):
+            with self.assertRaisesRegex(RuntimeError, "KL failed"):
+                cp_kl_overlap._AttentionWithReverseDispatch.backward(ctx, torch.ones(1), torch.ones(()))
+        self.assertEqual(events, ["launch", "launch", "kl", "wait", "wait"])
+
+    def test_reverse_index_key_drains_on_bmm_failure(self) -> None:
+        """The outstanding owner return must not escape even if the local BMM fails."""
+        events = []
+        pending = SimpleNamespace(wait=lambda: events.append("wait") or torch.ones(3, 1, 1, 2))
+        ctx = SimpleNamespace(saved_tensors=(torch.zeros(1, 3, 1, 2),) * 15, group=None,
+                              kl_args=(None, None, 1., 1., None), index_route=object(), route=object())
+
+        def fail(*_args):
+            events.append("bmm")
+            raise RuntimeError("failed BMM")
+
+        with patch.object(cp_kl_overlap, "_start_inverse", return_value=(None, None)), \
+                patch.object(ops, "deepseek_sparse_attention_absorbed_grad", return_value=ctx.saved_tensors[:4]), \
+                patch.object(cp_kl_overlap, "student_gradients", return_value=ctx.saved_tensors[:3]), \
+                patch.object(cp_kl_overlap, "launch_owner_gradient", return_value=pending), \
+                patch.object(cp_kl_overlap, "_absorption_backward", side_effect=fail):
+            with self.assertRaisesRegex(RuntimeError, "failed BMM"):
+                cp_kl_overlap._AttentionWithReverseDispatch.backward(ctx, torch.ones(1), torch.ones(()))
+        self.assertEqual(events, ["bmm", "wait"])
+
+    def test_stage_options_reject_incomplete_schedules(self) -> None:
+        """Fail before any collective when topology or inverse dependencies are missing."""
+        settings = {
+            "config": _config(), "context": {"cp_size": 2}, "kv_cp_size": 2,
+            "index_k_comm": "all_to_all_v", "indexer_load_balance": "greedy",
+        }
+        with self.assertRaisesRegex(ValueError, "indexer_node_ids"):
+            DeepseekSparseAttention(**settings, cp_comm_overlap=True, relay_index_k=True)
+        with self.assertRaisesRegex(ValueError, "cp_comm_overlap"):
+            DeepseekSparseAttention(**settings, early_index_k=True)
+        with self.assertRaisesRegex(ValueError, "early_worker_inputs"):
+            DeepseekSparseAttention(**settings, cp_comm_overlap=True, early_index_k=True, early_worker_inputs=True)
+        with self.assertRaisesRegex(ValueError, "early_worker_inputs"):
+            DeepseekSparseAttention(**settings, early_worker_inputs=True)
+        with self.assertRaisesRegex(ValueError, "compact_topk"):
+            DeepseekSparseAttention(config=_config(), compact_topk=True)
+        with self.assertRaisesRegex(ValueError, "overlap_main_kv_backward"):
+            DeepseekSparseAttention(**settings, cp_comm_overlap=True, overlap_index_k_backward=True)
+
+    def test_overlap_requires_deferred_kl_and_a2av(self) -> None:
+        """Do not silently switch communication backends to activate the joint VJP."""
+        for settings in ({"main_kv_comm": "all_to_all_v"}, {"indexer_kl_backward": True}):
+            with self.assertRaisesRegex(ValueError, "overlap_main_kv_backward"):
+                DeepseekSparseAttention(
+                    config=_config(), context={"cp_size": 2}, kv_cp_size=2, cp_comm_overlap=True,
+                    overlap_main_kv_backward=True, **settings,
+                )
+
+    def test_validated_document_lengths_reuse_the_batch_plan(self) -> None:
+        """Feature: DSA packed CP route caching.
+
+        Description: Bind one document plan from both host lengths and owner intersections.
+        Expectation: Identical routes are shared, invalid lengths and incompatible CP sizes still fail.
+        """
+        config = CPBatchPlanConfig(2, 0, ratios=(1,), windows=(), index_k_comm="all_to_all_v")
+        documents = packed_document_plan((1, 8), (1, 8), 1, 4, 2, 0)
+        cached = prepare_cp_batch((1, 7), config)
+        self.assertIs(prepare_cp_batch(documents, config), cached)
+        for bad in (True, 1.0, 0):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "host integers"):
+                prepare_cp_batch((bad, 7), config)
+            with self.subTest(plan=bad), self.assertRaisesRegex(ValueError, "host integers"):
+                PackedDocumentPlan((bad, 7), (), (), ())
+        with self.assertRaisesRegex(ValueError, "divide evenly"):
+            prepare_cp_batch(documents, CPBatchPlanConfig(3, 0))
+
     def test_advanced_options_require_an_actual_cp_request(self):
         """Feature: DSA CP option validation.
 
@@ -533,6 +898,42 @@ class TestPackedDSAInvocation(unittest.TestCase):
         for overlap in (False, True):
             with self.subTest(overlap=overlap):
                 self._check_worker_schedule(overlap)
+
+    def test_cached_selection_defers_index_wait_only_until_main_is_ready(self) -> None:
+        """Feature: Non-shared sparse CP replay.
+
+        Description: Reuse cached TopK and exercise a stop during owner projection.
+        Expectation: Replay skips worker transport and drains pending Index K exactly once.
+        """
+        module = DeepseekSparseAttention(
+            config=_config(), context={"cp_size": 2}, kv_cp_size=2, cp_comm_overlap=True,
+            indexer_load_balance="greedy", index_k_comm="all_to_all_v", exclude_indexer_recompute=True,
+        )
+        plan = SimpleNamespace(index_key=object(), worker_route=object())
+        metadata = SimpleNamespace(batch_plan=SimpleNamespace(for_ratio=lambda _: plan))
+        query, key, weights = torch.randn(1, 2, 2, 4), torch.randn(1, 2, 1, 4), torch.randn(1, 2, 2)
+        inputs = SparseAttentionInputs((query, key, weights), (query, key, query, key), metadata, False)
+        events = []
+        index = SimpleNamespace(handle=Mock())
+        main = SimpleNamespace(wait=lambda: events.append("main_wait") or (key, key))
+        path = f"{CPDeepseekSparseAttentionModule.__module__}.is_recomputing"
+        with patch(path, return_value=True), patch.object(module, "_launch_worker_inputs") as worker, \
+                patch.object(module, "_launch_index_bank", side_effect=lambda _: events.append("index") or index), \
+                patch.object(module, "_launch_main_banks", side_effect=lambda _: events.append("main") or main), \
+                patch.object(module, "_consume_index_bank", side_effect=lambda *_: events.append("index_wait")
+                             or (None, key)), \
+                patch.object(module, "_finish_worker_topk", return_value=torch.zeros(2, 1, 1)), \
+                patch.object(module, "_prepare_owner_queries", side_effect=lambda _: events.append("owner")
+                             or (query, query, query)) as owner:
+            result = module.exchange_attention(inputs)
+            self.assertIs(result.index_states[1], key)
+            self.assertEqual(events, ["index", "main", "owner", "main_wait", "index_wait"])
+            index.handle.wait.assert_not_called()
+            owner.side_effect = RuntimeError("replay stopped")
+            with self.assertRaisesRegex(RuntimeError, "replay stopped"):
+                module.exchange_attention(inputs)
+            index.handle.wait.assert_called_once_with()
+            worker.assert_not_called()
 
     def _check_worker_schedule(self, overlap: bool) -> None:
         """Record launch and wait events within one independent invocation."""

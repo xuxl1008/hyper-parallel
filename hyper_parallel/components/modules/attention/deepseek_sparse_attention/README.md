@@ -39,6 +39,17 @@ plan_overrides:
 | `indexer_balance_block_size` | 未填 | greedy/hybrid 默认 2048；none/zigzag 不应显式填写。 |
 | `indexer_zigzag_min_length` | 未填 | hybrid 必填的原文档长度阈值；其他模式不填。 |
 | `exclude_indexer_recompute` | `false` | 在 HyperParallel 重计算中复用本次调用的 TopK ID 或 dense 学生统计量。 |
+| `indexer_kl_backward` | `false` | 非共享、TP1 稀疏训练时，在 HyperParallel 非重入重计算中将 KLGrad 延至反向执行一次。 |
+| `defer_q_absorption` | `false` | 先提交 CP 通信，再做主 Q 与 K 权重的吸收 BMM。要求开启 `cp_comm_overlap`。 |
+| `overlap_main_kv_backward` | `false` | 主 dKV 回传期间计算 KLGrad。要求开启 `indexer_kl_backward`、`cp_comm_overlap` 并使用主 KV A2AV。 |
+| `early_index_k` | `false` | 在主分支投影前提交 Index K，均衡时在 Q 升维前提交 worker 输入。要求开启 `cp_comm_overlap`。 |
+| `early_worker_inputs` | `false` | 先发 worker 输入，再投影并提交 Index K。要求均衡和 `cp_comm_overlap`，与 `early_index_k` 互斥。 |
+| `compact_topk` | `false` | 开启均衡时可将远端返回的两个文档内 TopK ID 打包到一个 int32。长文档或奇数列自动回退。 |
+| `relay_index_k` | `false` | 跨节点只发送一份重复请求的 K，在目标节点分发。要求均衡、Index K A2AV、通信重叠和节点编号。 |
+| `overlap_index_k_backward` | `false` | 用主 Q 吸收的反向 BMM 覆盖 owner dIndex K 回传。要求均衡、Index K A2AV、`overlap_main_kv_backward` 和 `defer_q_absorption`。 |
+| `skip_unlogged_kl` | `false` | 未采集稀疏 KL 时，普通训练路径也可跳过 CANN 额外的 FP32 标量计算。仍计算学生梯度。 |
+| `indexer_placement` | `none` | 在已有均衡方案上重新分配完整任务组。可选 `rank` 或 `node`。 |
+| `indexer_node_ids` | 未填 | `node` 模式必填，按 CP 组内 rank 顺序提供每张卡所在节点的非负整数编号。 |
 | `cp_comm_overlap` | `false` | 开启时允许 worker 投影、LI 与 bank 传输重叠；关闭时先消费 bank，再计算。 |
 
 例如，在上面的 TP1/CP2 attention 配置中加入：
@@ -63,6 +74,46 @@ TopK、梯度和优化器状态。普通确定性和 Torch-NPU Level 3 可能产
 这些高级 CP 选项当前要求 TP1、CP>1、eager、物理输入 `[1, local_tokens, hidden]`。
 普通 AG 路径保留 `[B, local_tokens, hidden]`；若逻辑 batch 大于 1，应先使用经过联合验证的
 CP 前展平数据入口，不能仅在本地 attention 内 reshape 来替代全局文档规划。
+
+### 按通信量选择执行卡
+
+`indexer_placement` 适用于非压缩 DSA 的 zigzag、greedy 和 hybrid。它保留每组任务的查询行数、
+各文档内的选点区间和原始 owner，只改变整组交给哪张卡。所有 rank 需使用相同的全局文档长度、
+并行配置和 SciPy 版本。只有显式启用重排时才加载 `scipy.optimize.linear_sum_assignment`。
+
+- 单机可选 `rank`，最大化执行卡与本地 Q 的交集。这样可同时减少分发和 TopK 回传。
+- 多机可选 `node`，同时评估优先留在同一节点的匹配。CP4 跨两台机器且 rank 交错时，
+  可设 `indexer_node_ids: [0, 1, 0, 1]`。编号来自实际 CP 组，所有 rank 必须一致。
+- 候选与原分配比较 Q 行数，使用 Index K A2AV 时还计算 worker 和 owner 所需前缀的并集。
+  分别检查总远端行数、最大单卡收发和最大点对点传输。节点模式还检查对应的跨节点指标。
+  所有指标均不增加且至少一项下降才接受。该评分比较直发流量。重排和下述中继可以独立启用。
+- 输入、TopK 返回及 Index K 前向遵循相同的置换。主 KV、owner 上的 SFA/KL、dIndex K
+  的反向路由不变。首次规划有额外 CPU 成本，相同几何与拓扑复用缓存。
+
+### 可选的两阶段 Index K 通信
+
+在非共享 TP1 稀疏 DSA 上使用以下示例。节点标签必须和真实 CP 组内顺序一致。中继本身不需要 SciPy。
+
+```yaml
+kv_cp_size: 4
+cp_comm_overlap: true
+indexer_load_balance: greedy
+index_k_comm: all_to_all_v
+indexer_node_ids: [0, 1, 0, 1]
+early_index_k: true
+relay_index_k: true
+```
+
+若同一源分片上属于同一文档的 K 前缀被目标节点的两张卡分别请求 100 和 600 行，
+源端只向需要 600 行的卡发送一次。该卡保留自己的 600 行，向同节点另一张卡转发前 100 行。
+首轮跨节点传 600 行，第二轮节点内传 100 行。源端与目标端本来就在同节点的需求也放在第二轮。
+最后按直接 A2AV 的源顺序恢复行，沿用同一套 LI 紧凑下标和 owner KL 视图。
+两轮都使用现有 CP 组，第二轮跨节点的有效行数为零。所有 rank 都要参与，含没有收发数据的 rank。
+
+没有跨节点重复请求时，全组回到单轮直发。启用 TopK 复用后的重放仅传 owner 的 KL 前缀，
+反向仍直接回到原 owner。主 KV、worker 输入和 TopK 均不经过这个中继。
+这项策略增加一次集体通信、打包以及恢复操作，适合比较跨节点带宽受限且有大量共享前缀的配置。
+调用者需保证所有 CP rank 的文档边界、节点编号和开关相同。
 
 TP 度和总 CP 度仍写在 `accelerator` 中，改 `accelerator.cp_size` 时须同步改 `kv_cp_size`。
 `*.self_attn` 匹配完整的注意力模块，框架自动选择本地或上下文并行实现；
@@ -95,30 +146,65 @@ CP 按序列维切分输入和输出，不切分参数。例如 TP2 × CP2 时�
 3. CP 成员借用 `CPBatchPlan(ratios=(1,), windows=())`：公共模块负责文档路由、任务分配、pack 缓存；
    不重复实现 CSA2 的规划，不引入 CSA2 的压缩或 SWA；DSA 的 Full/Shared 角色沿用主干实现。
 4. 均衡开启时，`launch_indexer_inputs` 发送 detached qr、weights 和原位置 cos/sin；worker 重投影 Q，
-   用 `packed_lightning_indexer` 选择，`launch_result` 返回 TopK。等 dtype 字段共用一次输入传输，
+   用 `dsa_indexer_packed` 选择，`launch_result` 返回 TopK。等 dtype 字段共用一次输入传输，
    不同 dtype 保留各自精度。TopK 保持文档内 ID、原槽位和 `-1`，不额外排序。
 5. Index K A2AV 合并 worker 与 owner 的请求；worker 只读无梯度 bank，KL 保留 owner 的可微前缀。
    main KV 按 owner 文档前缀发送。两个路由独立，不能用 worker 的分配替代主 attention 布局。
    main KV 和未均衡 Index K 使用公共可微 A2AV；均衡 Index K 才使用 owner KL 区间的受限反向。
 6. SFA 与 teacher/KL 复用连续主 Q/RoPE Q；DSA 消费端不再产生随后被切掉的零 padding 尾部。
    公共 `deepseek_sparse_attention_absorbed` 接口仍默认保留旧输出宽度。
-7. backward 由现有通信 autograd 实现反向传输和多源 SUM。SFA 优先使用支持 `value=None` 的
+7. 默认由现有通信 autograd 实现反向传输和多源 SUM。SFA 优先使用支持 `value=None` 的
    TorchNPU 或扩展接口，直接返回合并的 dK，避免分别转低精度再相加。BF16 舍入可能与旧求和不同。
    单独使用 SFA 时，若 TorchNPU 要求显式 V 且未安装扩展，则保留传两份 K 并相加 dK、dV 的路径。
-   完整 DSA 的 Lightning Indexer 仍依赖扩展。
+   LI、SFA 和 KL 由 OpSelect 分别选择实现，做性能对照时应记录实际后端。
 
-`cp_comm_overlap=True` 当前提交顺序是输入分发 → Index K → main KV → LI 后 TopK 返回。
-worker 投影可覆盖 Index K 等待，LI 可覆盖 main KV；TopK 返回提交后，执行 owner Index Q 投影、
-RoPE 和主 Q 布局整理，再等待使用这些通信结果。owner Index Q 仍参与 KL 梯度，worker 选择仍为
-无梯度计算；二者的投影形状和数学不变，参数调用保留在同一次 attention/FSDP/重计算边界内。
-**同组 main KV 尚未完成时，TopK 仍可能排队。** 此开关不等于所有通信已隐藏，也没有新增反向
-launch/wait 调度。latent KV 与 RoPE K 复用同一份路由，分别通信，避免拼接和拆分后的连续化复制。
+### 前向通信与计算顺序
+
+以下为稀疏训练、非共享 Indexer、开启均衡及 `cp_comm_overlap=True`、两个提前发送选项均关闭的首次前向。
+
+1. 本地 `linear_qkv` 一次生成低秩 Q、latent KV 和 RoPE K。Q 归一化后经 `q_b_proj` 升维，
+   再把 `kv_b_proj` 的 K 权重吸收到主 Q。KV 归一化、主 Q/K 旋转和 Index K、weights 的准备
+   也在通信前完成。开启 `defer_q_absorption` 时，将吸收 BMM 移到第 2 步的通信提交之后、
+   第一次等待之前。其余投影和旋转仍在提交前完成。
+2. 依次提交 worker 输入、Index K、主 latent KV、主 RoPE K。后两者复用路由，各自通信。
+   输入到达后，worker 从 qr 重投影 Index Q 并旋转，此时 Index K 和主 KV 都可能还在传输。
+3. worker 等到 Index K 即可做 Lightning Indexer（LI）选点。LI 无需主 KV，能覆盖主 KV 的剩余传输。
+   若主 KV 已完成，二者的实际重叠为零。若主 KV 仍在传输，同组 TopK 回传可能排队。
+4. 提交 TopK 后，原 Q 所在的 owner 计算可微的 Index Q 和 RoPE，并将主 Q 及其旋转分量整理为连续布局。
+   这里只整理主 Q 的布局，不重复主 Q 的投影。随后取回主 KV 和 TopK，再执行 SFA。
+   SFA 的输出经 `kv_b_proj` 的 V 权重恢复值向量，最后做输出投影。
+
+设置 `early_index_k: true` 后，前两步改成下面的调度。它与 `defer_q_absorption` 可以独立使用。
+
+1. 从 `hidden_states.detach()` 计算 Index K 的投影、归一化和 RoPE，立即提交 Index K。
+2. 计算 Indexer weights、共享 `linear_qkv` 和低秩 Q 归一化。qr 就绪后提交 worker 输入。
+3. 计算 `q_b_proj`、主 KV 归一化和主 Q/K RoPE。若有中继，先提交节点内转发，再提交两笔主 KV。
+4. 若开启 `defer_q_absorption`，在通信提交后计算主 Q 吸收 BMM。worker 拿到输入即可重投影，
+   等到 Index K 后选点。TopK 回传后的 owner 计算顺序保持不变。
+
+设置 `early_worker_inputs: true` 且关闭 `early_index_k` 时，先执行上述第 2 步，再执行第 1 步。
+当两笔传输共用通信流且 Index K 较慢时，worker 可以先恢复输入并投影 Index Q，在 LI 前才消费 Index K。
+当 Index K 能在低秩投影期间传完时，先发送它也可能更合适。复用缓存 TopK 的重放保持前向的投影顺序，
+跳过 worker 分发、LI 和 TopK 回传。
+
+`compact_topk: true` 使用全组相同的文档长度判断返回格式。最长文档不超过 65535 且 TopK 为偶数时，
+将文档内 ID 范围 `[-1, 65534]` 平移到 signed int16，每两个槽位按位组成一个 int32 传输。
+owner 恢复原 dtype、原顺序与所有 `-1`，旁路行不编码。超出边界时整组保留原格式。
+它只减少远端 TopK 有效载荷，编码、解码与临时缓冲仍有成本。
+
+以上选项均沿用已有 CP 组和通信流。提前发送 Index K 也可能让 worker 输入排在其后，
+要比较最慢卡完成 LI 和 SFA 的时间。中继使用前先核对跨机传输减少是否抵消节点内代价。
+
+关闭均衡时没有 worker 输入和 TopK 回传，owner 用本地 Index Q 选点。开启通信重叠时，
+LI 同样可以与尚未完成的主 KV 通信重叠。反向的提交顺序由独立的反向选项控制。
 
 dense warm-up 不执行 worker LI/TopK，自动使用有效 `mode="none"` 的计划；主 KV 和 Index K
 的传输选项仍生效。切到 sparse 后恢复配置的选择策略。dense KL 本身的均衡不在此次功能中。
 
 `packed_document_plan` 在 CPU 上根据全局文档边界和本 rank 的分片计算 Q 交集与因果 K 前缀。
 它按边界、批大小、分片长度和 CP 拓扑缓存，文档边界改变时重新计算。
+DSA 复用文档计划中已校验的长度元组，跨层命中时省去逐个文档的类型与正值检查。
+直接向 `prepare_cp_batch` 传入原始长度时仍逐项校验。新计划在计算边界时检查总长能否按 CP 等分。
 不可变 `CPBatchPlan` 仅含主机端文档与路由，可跨层复用；调用者可通过 `cp_batch_plan` 传入。
 模块校验完整长度、CP size/rank 与选项，拒绝过期计划。长度 tensor 的有界缓存按完整端点、设备和
 创建 stream 区分，并兼容 inference 后训练。这里未接入 Trainer 预取，不保存训练激活，也不改变
@@ -132,13 +218,74 @@ dense warm-up 不执行 worker LI/TopK，自动使用有效 `mode="none"` 的计
 - 稀疏训练按本次调用保存原 query 顺序的 int32 TopK ID。重放跳过 LI，开启均衡时也跳过
   worker 输入分发、重投影和结果回传。异步句柄和 worker 激活不跨重放复用。
 - 均衡且 `index_k_comm: all_to_all_v` 时，首次前向发送选择和 KL 所需前缀的并集，
-  重放只发送原 query 所在 rank 的 KL 前缀。原有可微梯度路径和累加精度保持不变。
-  `all_gather` 的通信范围不变。owner 学生投影、主 attention 和 KL 仍参与重计算。
+  重放只发送原 query 所在 rank 的 KL 前缀。反向仅回传这部分梯度，K 的源 rank
+  将低精度的本地与远端贡献用 FP32 累加，最后转回输入梯度的类型。
+  非共享 TP1 开启 `cp_comm_overlap` 时，重放仍先提交 Index K，再提交主 KV。
+  此时无需等待 Index K 选点，可以先算 owner Index Q、整理主 Q 布局并取回主 KV，
+  再取回 Index K。两组通信都在本次 attention 的交换阶段内完成。
+  `all_gather` 的通信范围不变。owner 学生投影和主 attention 仍参与重计算。默认也重算 KL。
 - Dense warm-up 仅复用本层学生分数的 FP32 最大值和指数和。不同层的主 attention 和 teacher 仍独立计算。
 
 以每卡 8192 个 query、TopK 2048 为例，每个独立选择保留 64 MiB 的 ID，
 dense 单个 Index K 头的统计量合计 64 KiB。按同时在内存中的层和 micro-batch 估算容量。
 默认关闭，普通 Torch checkpoint 不会复用这些结果。
+
+## 在反向计算稀疏 KL
+
+在 attention 的 `implementation` 下可独立配置以下两项，默认均为 `false`。
+
+```yaml
+exclude_indexer_recompute: true
+indexer_kl_backward: true
+```
+
+第一项复用选点，第二项把稀疏 KL 延后到反向，按采集需求求值。后者适用于 HyperParallel 非重入 eager
+checkpoint 中的非共享 TP1 稀疏训练，需要主机端 TND 累计长度和可训练的学生投影。
+未重计算、重入 checkpoint、IndexShare、TP 多卡、dense warm-up 和评估均沿用原路径。
+
+开启第二项且满足条件时，首次前向和重放都只连接辅助梯度。反向通过 checkpoint 恢复学生输入、
+已截断梯度的教师输入、TopK 和 softmax 统计。每次反向只计算一次 KLGrad。
+梯度只传给学生 Q、K 和 weights，沿用现有辅助损失缩放、CP 归约和参数梯度钩子。
+
+CANN 分支在无需记录时用 `dsa_indexer_kl_packed_grad` 返回三组学生梯度，跳过独立的 FP32 标量计算。
+采集时仍走 `dsa_indexer_kl_packed`，按原公式计算真实标量。native 后端仍通过原生 KL 求导。
+公开 loss 接口的结果和返回时机均保持不变。
+
+普通前向或未启用重计算时，`skip_unlogged_kl: true` 可单独应用于非共享 TP1 稀疏训练。
+`aux_loss_auto_scale` 只需要学生梯度，内部 `dsa_indexer_kl_packed_edge` 跳过额外的标量求值。
+该内部返回值不能用于日志。需要读 KL 时使用下面的 `capture_dsa_kl()` 或公开标量接口。
+显式采集时仍计算 FP32 teacher 与 student 的稳定 KL，保留同一融合梯度与缩放。
+dense warm-up、IndexShare、TP 多卡和评估不使用这个开关。
+
+在该路径上，启用 `overlap_main_kv_backward` 且主 KV 需要跨卡交换时，单个一阶反向节点按以下顺序执行。
+
+1. 使用本次 SFA 的输出、最大值和指数和计算主 Q、latent KV 与旋转分量的梯度。
+2. 先发 RoPE K 梯度，再发 latent KV 梯度。两笔 A2AV 都使用原前向的逆向 splits。
+3. 计算学生 KLGrad，必要时计算稳定标量。退出该节点前等待两笔请求，异常路径也会等待。
+4. 普通 autograd 继续执行主 KV 本地旁路和打包的反向，按原数据类型累加。
+
+如需继续覆盖 dIndex K，额外设置 `overlap_index_k_backward: true` 与 `defer_q_absorption: true`，
+并开启均衡及 Index K A2AV。KLGrad 生成学生梯度后只发原 owner 的 dIndex K，
+同一反向节点执行主 Q 吸收的两笔 BMM，分别返回吸收前的 Q 梯度与 K 升维权重切片的梯度。
+退出前等待 dIndex K，在源端按原顺序以 FP32 累加 BF16 贡献，再转回输入精度。
+这个分支自行连接吸收前的 Q、权重切片与原始 Index K，避免普通 autograd 重复执行 BMM 反向和通信。
+
+仅用于完整的一阶训练反向。主 KV 全部在本地或延后 KL 的条件不满足时，沿用普通反向。
+`defer_q_absorption` 独立控制前向及重放的 BMM 时机，适用于开启 CP 重叠的非共享 TP1 稀疏路径。
+
+每个微批可按需采集稀疏 KL，在反向完成后按首次前向的调用顺序读取。
+
+```python
+from hyper_parallel.components.modules.attention.deepseek_sparse_attention.deferred_kl import capture_dsa_kl
+
+with capture_dsa_kl() as records:
+    loss = forward_loss(batch)
+loss.backward()
+```
+
+`record.value` 是本 rank 的 KL 均值，已乘辅助损失系数，未乘反向缩放。尚未计算时为 `None`。
+`record.rows` 是原算子处理的 Q 行数，包括送入的补齐行。采集本身不发起通信。
+按行汇总时，在同一层分别累加 `value * rows` 和 `rows` 后再相除。
 
 ## 验证边界
 

@@ -1,0 +1,70 @@
+--- a/arch35/chunk_fwd_h_cube.h
++++ b/arch35/chunk_fwd_h_cube.h
+@@ -316,3 +316,3 @@
+     {
+-        return FwdHHOffset(args_.tiling, unit.sequence, head.hv, chunk.globalChunk);
++        return (uint64_t(chunk.globalChunk & 1U) * args_.tiling.vNumHead + head.hv) * FWD_H_K * FWD_H_V;
+     }
+--- a/arch35/chunk_fwd_h_vec.h
++++ b/arch35/chunk_fwd_h_vec.h
+@@ -157,2 +157,2 @@
+-template <bool HAS_P, bool SCALAR_G, bool WRITE_RIGHT, bool ZERO_STATE, typename PType>
++template <bool HAS_P, bool SCALAR_G, bool WRITE_RIGHT, bool ZERO_STATE, typename PType, bool ZERO_U = false>
+ __simd_vf__ inline void FwdHStage1Arch35Vf(__ubuf__ bfloat16_t *uAndVNew,
+@@ -199,3 +199,8 @@
+             const uint32_t fp32Offset = rowFp32Offset + col;
+-            FwdHLoadAsFloat<bfloat16_t>(u0, u1, uAndVNew + bf16Offset, mask16);
++            if constexpr (ZERO_U) {
++                Duplicate(u0, 0.0f, mask32);
++                Duplicate(u1, 0.0f, mask32);
++            } else {
++                FwdHLoadAsFloat<bfloat16_t>(u0, u1, uAndVNew + bf16Offset, mask16);
++            }
+             if constexpr (HAS_P) {
+@@ -529,3 +534,3 @@
+     {
+-        return FwdHHOffset(args_.tiling, unit.sequence, head.hv, chunk.globalChunk);
++        return (uint64_t(chunk.globalChunk & 1U) * args_.tiling.vNumHead + head.hv) * FWD_H_K * FWD_H_V;
+     }
+@@ -677,6 +682,13 @@
+         } else {
+-            AscendC::VF_CALL<FwdHStage1Arch35Vf<HAS_P, false, WRITE_RIGHT, ZERO_STATE, PType>>(
+-                reinterpret_cast<__ubuf__ bfloat16_t *>(WorkBf16Slot(inputSlot).GetPhyAddr()), p,
+-                reinterpret_cast<__ubuf__ float *>(GateScaleSlot(inputSlot).GetPhyAddr()), right, state,
+-                static_cast<uint16_t>(chunk.validTokens));
++            if (args_.tiling.useInitialState) {
++                AscendC::VF_CALL<FwdHStage1Arch35Vf<HAS_P, false, WRITE_RIGHT, ZERO_STATE, PType, true>>(
++                    reinterpret_cast<__ubuf__ bfloat16_t *>(WorkBf16Slot(inputSlot).GetPhyAddr()), p,
++                    reinterpret_cast<__ubuf__ float *>(GateScaleSlot(inputSlot).GetPhyAddr()), right, state,
++                    static_cast<uint16_t>(chunk.validTokens));
++            } else {
++                AscendC::VF_CALL<FwdHStage1Arch35Vf<HAS_P, false, WRITE_RIGHT, ZERO_STATE, PType>>(
++                    reinterpret_cast<__ubuf__ bfloat16_t *>(WorkBf16Slot(inputSlot).GetPhyAddr()), p,
++                    reinterpret_cast<__ubuf__ float *>(GateScaleSlot(inputSlot).GetPhyAddr()), right, state,
++                    static_cast<uint16_t>(chunk.validTokens));
++            }
+         }
+@@ -701,4 +713,3 @@
+         }
+-        AscendC::DataCopy(vNew[UOffset(unit, chunk, head)], WorkBf16Slot(inputSlot),
+-                          chunk.validTokens * FWD_H_V);
++        // The summary consumer only needs the right operand and the final state.
+         if constexpr (WRITE_RIGHT) {
+@@ -742,4 +753,6 @@
+         u.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+-        AscendC::DataCopy(WorkBf16Slot(inputSlot), u[UOffset(unit, chunk, head)],
+-                          chunk.validTokens * FWD_H_V);
++        if (!args_.tiling.useInitialState) {
++            AscendC::DataCopy(WorkBf16Slot(inputSlot), u[UOffset(unit, chunk, head)],
++                              chunk.validTokens * FWD_H_V);
++        }
+         if constexpr (CompilePolicy::GATE_MODE == FwdHGateMode::SCALAR_G) {
+@@ -800,4 +813,6 @@
+                 u.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+-                AscendC::DataCopy(WorkBf16Slot(slot), u[UOffset(unit, chunk, head)],
+-                                  chunk.validTokens * FWD_H_V);
++                if (!args_.tiling.useInitialState) {
++                    AscendC::DataCopy(WorkBf16Slot(slot), u[UOffset(unit, chunk, head)],
++                                      chunk.validTokens * FWD_H_V);
++                }
+                 if constexpr (CompilePolicy::GATE_MODE == FwdHGateMode::SCALAR_G) {

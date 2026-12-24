@@ -159,6 +159,40 @@ class TestDualCP(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "forward transitions"):
                 replay.terminal_states(ops, (raw,) * 6, 0.5, (None, None))
 
+    def test_segment_scan_provider(self):
+        """Feature: Paired local state and transition production.
+        Description: Replace the two native scans only on the initial forward pass.
+        Expectation: Segment order and adjoints survive compact replay and no second network call is needed.
+        """
+        raw = torch.ones(1, 2, 128, 128)
+        prepared = SimpleNamespace(kg=raw, w=raw, u=raw, gk=raw)
+        shift, matrix = _maps().split(128, dim=-1)
+        matrix[:, 0, 1] = torch.arange(1, 5)
+        provider = Mock(return_value=(shift, matrix))
+        cache, ops = state._CPEntryCache(), Mock()
+        first = _scan(False, use_scan=True)
+        first.segment_scan = provider
+        with patch.object(state, "bind_cp_recompute_cache", return_value=(cache, False)):
+            entries = first.initial_states(ops, prepared, first.receive(raw, True))
+        self.assertEqual(provider.call_args.args[0].shape, (1, 4, 64, 128))
+        self.assertEqual(entries[1, :, 0, 0].tolist(), [16., 56.])
+        ops.chunk_fwd_h.assert_not_called()
+        replay = _scan(False, use_scan=True)
+        replay.segment_scan = provider
+        ops.chunk_fwd_h.return_value = None, None, shift
+        with patch.object(state, "bind_cp_recompute_cache", return_value=(cache, True)):
+            restored = replay.initial_states(ops, prepared, replay.receive(raw, True))
+        torch.testing.assert_close(restored, entries, rtol=0, atol=0)
+        provider.assert_called_once()
+        ops.chunk_fwd_h.assert_called_once()
+        replay.executor.scan_affine.assert_not_called()
+        expected = matrix.reshape(2, 2, 128, 128).transpose(0, 1).flip(0).transpose(-1, -2)
+        torch.testing.assert_close(replay.local_transition, expected)
+        for invalid in (matrix.bfloat16(), matrix[:2], matrix.unsqueeze(0)):
+            provider.return_value = shift, invalid
+            with self.assertRaisesRegex(ValueError, "folded_heads"):
+                first._forward_scans(ops, prepared, False)
+
     def test_backward_only(self):
         """Feature: Local KDA schedules.
         Description: Run the segmented backward summary with an unsegmented forward.

@@ -15,7 +15,7 @@
 """Chunk-aligned KDA windows sharing one rank-level affine exchange."""
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Callable
 
 import torch
 
@@ -24,6 +24,7 @@ from .direct_rd import KDAStateDirectRD
 
 
 SEGMENT_MODES = ("dual_cp", "dual_cp_scan")
+SegmentScan = Callable[[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]
 
 
 def validate_local_schedule(mode: str, segments: int, protocol: str, cache_boundary: bool, reuse: bool) -> None:
@@ -72,10 +73,12 @@ class SegmentedStateExchange(NativeStateExchange):
 
     def __init__(self, mesh: Any, executor: KDAStateDirectRD | None, tokens: int, heads: int, *,
                  reuse: bool, cache_key: object, cache_boundary: bool, backward_only: bool = False,
-                 segments: int = 2, scan: bool = False) -> None:
+                 segments: int = 2, scan: bool = False, segment_scan: SegmentScan | None = None) -> None:
         """Split one dense document at a native chunk boundary before any communication."""
         if scan and backward_only:
             raise ValueError("Dual CP scan requires both forward and backward segments")
+        if segment_scan is not None and (not scan or not callable(segment_scan)):
+            raise ValueError("A segment scan must be a callable used with dual_cp_scan")
         if mesh is not None and not isinstance(executor, KDAStateDirectRD):
             raise ValueError("Dual CP requires direct_rd")
         if mesh is None and (executor is not None or backward_only):
@@ -91,6 +94,7 @@ class SegmentedStateExchange(NativeStateExchange):
                                     getattr(executor, "shard_size", 1)),
                          algorithm="kda_dual_cp_scan" if scan else "kda_dual_cp")
         self.scan = scan
+        self.segment_scan = segment_scan
         self.segments = segments
         self.window = tokens // segments
         self.cache_boundary = cache_boundary
@@ -120,18 +124,30 @@ class SegmentedStateExchange(NativeStateExchange):
         """Fold independent segment summaries into the native head dimension."""
         kg, weight, value, gate = map(self._fold, (prepared.kg, prepared.w, prepared.u, prepared.gk))
 
+        def _unfold(tensor):
+            return tensor.reshape(self.heads, self.segments, 128, 128).transpose(0, 1)
+
         def _last(u, initial):
             final = ops.chunk_fwd_h(kg, weight, u, gk=gate, initial_state=initial,
                                     output_final_state=True, use_exp2=True)[2]
-            return final.reshape(self.heads, self.segments, 128, 128).transpose(0, 1)
+            return _unfold(final)
 
-        state = _last(value, None)
         if replay:
+            state = _last(value, None)
             transition = self.local_transition.flip(0).transpose(-1, -2)
         else:
-            identity = torch.eye(128, device=state.device, dtype=torch.float32)
-            identity = identity.expand(1, self.heads * self.segments, 128, 128).contiguous()
-            transition = _last(torch.zeros_like(value), identity)
+            if self.segment_scan is None:
+                state = _last(value, None)
+                identity = torch.eye(128, device=state.device, dtype=torch.float32)
+                identity = identity.expand(1, self.heads * self.segments, 128, 128).contiguous()
+                transition = _last(torch.zeros_like(value), identity)
+            else:
+                shift, matrix = self.segment_scan(kg, weight, value, gate)
+                for tensor in (shift, matrix):
+                    if (not isinstance(tensor, torch.Tensor) or tensor.device != kg.device
+                            or tensor.dtype != torch.float32 or tensor.shape != (kg.shape[1], 128, 128)):
+                        raise ValueError("Segment scan must return two local FP32 [folded_heads, 128, 128] tensors")
+                state, transition = _unfold(shift), _unfold(matrix)
             # Keep exactly one compact reverse map per segment. The entry cache snapshots it at exchange.
             self.local_transition = transition.transpose(-1, -2).flip(0).contiguous()
         return torch.cat((state, transition), -1)

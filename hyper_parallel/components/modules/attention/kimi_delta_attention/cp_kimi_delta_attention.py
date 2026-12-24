@@ -59,7 +59,7 @@ from .kimi_delta_attention import KimiDeltaAttentionModule
 from .cp_recursive_doubling import KDAStateRecursiveDoubling
 from .direct_rd import DirectTransport, KDAStateDirectRD
 from .onesided import KDAOneSided, PacketTransport
-from .dual_cp import SEGMENT_MODES, SegmentedStateExchange, validate_local_schedule
+from .dual_cp import SEGMENT_MODES, SegmentedStateExchange, SegmentScan, validate_local_schedule
 from .ulysses_pipeline import overlap_kda_inputs
 
 
@@ -94,6 +94,7 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
         validate_local_schedule(local_state_mode, local_segments, state_cp_method, cache_segment_boundary,
                                 reuse_cp_state_on_recompute)
         self.local_segments = local_segments
+        self._segment_scan = None
         self._validate_conv_halo(optimize_conv_halo)
         self.local_state_mode = local_state_mode
         self.cache_segment_boundary = cache_segment_boundary
@@ -218,6 +219,19 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
                                 heads=self.num_v_heads // self.ulysses_size, summary_mode=summary_mode,
                                 parallel_prefix=parallel_prefix, prefix_stream=prefix_stream)
 
+    def bind_segment_scan(self, scan: SegmentScan | None) -> None:
+        """Set an optional summary operator for dense Ascend C Dual CP before training.
+
+        Args:
+            scan: Callable on folded kg, w, u and log2 gate tensors. Return FP32 S
+                and M in head-major segment order on the current stream. Pass None
+                to restore the two native FwdH calls. Keep the binding fixed through backward.
+        """
+        if scan is not None and (self.backend != "ascendc" or self.local_state_mode != "dual_cp_scan"
+                                 or not callable(scan)):
+            raise ValueError("A segment scan requires Ascend C, dual_cp_scan and a callable")
+        self._segment_scan = scan
+
     def _run_state_backend(self, operands: tuple, info: PackedSequenceInfo | None,
                            a_log: torch.Tensor, dt_bias: torch.Tensor) -> torch.Tensor:
         """Inject states inside backend autograd, reusing the local path at state degree one."""
@@ -229,6 +243,7 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
                 *operands, a_log=a_log.float(), dt_bias=dt_bias.float(), lower_bound=self.lower_bound,
                 state_cp=self.state_cp, cp_mesh=self.state_mesh, sequence_info=info,
                 local_state_mode=self.local_state_mode, local_segments=self.local_segments,
+                segment_scan=self._segment_scan,
                 cache_segment_boundary=self.cache_segment_boundary,
                 p2p_head_chunks=self.p2p_head_chunks,
                 reuse_cp_state_on_recompute=self.reuse_cp_state_on_recompute, cache_key=self._cp_entry_key)
@@ -1388,6 +1403,7 @@ def ascendc_state_kda(
     scale: float | None = None, lower_bound: float = -5.0,
     p2p_head_chunks: int = 1, reuse_cp_state_on_recompute: bool = False, cache_key: object = None,
     local_state_mode: str = "single", cache_segment_boundary: bool = False, local_segments: int = 2,
+    segment_scan: SegmentScan | None = None,
 ) -> torch.Tensor:
     """Run native KDA with P2P, AllGather, grouped AllGather/P2P, or RD.
 
@@ -1408,6 +1424,7 @@ def ascendc_state_kda(
         reuse_cp_state_on_recompute: Reuse this forward entry during a HyperParallel checkpoint replay.
         cache_key: Stable caller identity; direct callers otherwise follow invocation order.
         local_state_mode: Single, dual_cp, dual_cp_scan, two_segments or split_backward on dense direct RD.
+        segment_scan: Optional operator producing both local maps for dual_cp_scan.
         local_segments: Chunk-aligned local window count for dual_cp.
         cache_segment_boundary: Also save the internal window entries on checkpoint replay.
 
@@ -1418,6 +1435,8 @@ def ascendc_state_kda(
         These ABI conversions introduce rounding relative to FP32-input kernels.
     """
     _check_native_inputs(query, key, value, gate, beta, sequence_info)
+    if segment_scan is not None and local_state_mode != "dual_cp_scan":
+        raise ValueError("A segment scan requires dual_cp_scan")
     batch, tokens = query.shape[:2]
     offsets = None if sequence_info is None else sequence_info.local_offsets
     if batch > 1:
@@ -1432,7 +1451,7 @@ def ascendc_state_kda(
                                           reuse=reuse_cp_state_on_recompute, cache_key=cache_key,
                                           cache_boundary=cache_segment_boundary,
                                           backward_only=local_state_mode == "split_backward", segments=local_segments,
-                                          scan=local_state_mode == "dual_cp_scan")
+                                          scan=local_state_mode == "dual_cp_scan", segment_scan=segment_scan)
         offsets = None if exchange.backward_only else tuple(range(0, tokens + 1, exchange.window))
     else:
         if local_state_mode != "single" or cache_segment_boundary:

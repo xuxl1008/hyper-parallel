@@ -189,6 +189,41 @@ plan = prepare_cp_batch(document_lengths, CPBatchPlanConfig(
 设备地址和 metadata 仍在执行线程按需准备。本接口不创建后台线程，也不接管 Trainer、
 DataLoader 或 checkpoint 游标；Trainer CPU 预取将单独整理。
 
+### 按压缩率筛选并调整 Indexer 计划
+
+在上述主机计划中可独立设置三个选项。默认都关闭，保留现有手动配置。
+下面沿用 `plan.config`，示例假设 CP 组在同一台机器上，且投影输入宽度为 1280。
+
+```python
+from dataclasses import replace
+
+planned = prepare_cp_batch(document_lengths, replace(
+    plan.config,
+    min_saved_pairs_per_query=6 * 1280,  # 示例预算，需按业务验证
+    refine_indexer=True,
+    indexer_node_ids=(0,) * cp_size,
+))
+decision = planned.for_ratio(2).decision
+# 将 planned 作为 cp_batch_plan 传给模型，所有共享层和重计算复用同一份计划。
+```
+
+- `min_saved_pairs_per_query` 为每个本地 Q 行要求节省的峰值有效 QK 对数，非负整数。
+  以连续分片为基准，先用总对数除以 CP 后向上取整做理想下界，再看实际候选峰值。
+  两次都要求峰值差严格大于该值乘以本地 Q 行数。设为 0 仍要求削峰，`None` 跳过筛选。
+  r1 和 r2 独立判定。未通过时使用原 owner 选点和相应的 Index K 路由。
+- `refine_indexer=True` 仅用于 greedy/hybrid。尝试在轻重 worker 间交换等长区间，
+  保持每卡 Q 行数和 hybrid 成对长文分配。zigzag 仅筛选时可直接对镜像片段和首部余数计数。
+- `indexer_node_ids` 按 CP 组内 rank 顺序列出非负节点编号，如 `(7, 7, 4, 4)`。
+  同节点使用相同编号，`None` 保留原 worker 顺序。指定后尝试将整组任务放到更多 Q 所在的 rank
+  或节点。以初始候选为基准检查算量、远端 Q 与逆向 ID 行数、分段和前缀打包量。
+  Index K 使用前缀分发时还检查 owner 和 worker 的实际并集。静态指标改善不保证整步加速。
+
+选项要求显式指定候选模式。组内各 rank 的文档长度、候选参数、节点表和阈值必须一致，
+避免 collective 次序或 split 不匹配。新选项通过 `CPBatchPlanConfig` 传入。
+在启用选项的 r1/r2 计划中，`decision` 记录原峰值、理想下界、初始及最终候选峰值、
+是否采用、交换次数和每个物理 rank 对应的逻辑 worker 编号。空置换表示原顺序。
+预筛拒绝时两项候选峰值为空。未使用新选项或仅执行 SWA 时 `decision` 为 `None`。
+
 ## 适用组合
 
 Index K A2AV 当前面向普通因果选择，candidate pool 与量化 Index K cache 不在该路径的支持范围。

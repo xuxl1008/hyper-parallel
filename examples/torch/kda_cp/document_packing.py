@@ -156,3 +156,74 @@ def plan_document_order(lengths: Sequence[int], *, tokens_per_rank: int, ranks_p
         raise ValueError("Use a complete global row with equal shards and complete hosts")
     original = tuple(range(len(lengths)))
     return _best(lengths, original, _trials(lengths, original, tokens_per_rank, host), tokens_per_rank, host)
+
+
+def _load_bounds(lengths, order, shard, ranks):
+    """Count the busiest shard including independent padding at physical boundaries."""
+    pieces, tiles = [0] * ranks, [0] * ranks
+    triangular = offset = 0
+    for i in order:
+        end = offset + lengths[i]
+        distance = (end - 1) // shard - offset // shard
+        triangular += distance * (distance + 1) // 2
+        while offset < end:
+            rank = offset // shard
+            stop = min((rank + 1) * shard, end)
+            pieces[rank] += 1
+            tiles[rank] += (stop - offset + 63) // 64
+            offset = stop
+    while offset < ranks * shard:
+        rank = offset // shard
+        pieces[rank] += 1
+        tiles[rank] += (shard - offset % shard + 63) // 64
+        offset = (rank + 1) * shard
+    return max(pieces), max(tiles), triangular
+
+
+def plan_guarded_order(lengths: Sequence[int], *, tokens_per_rank: int, ranks: int,
+                       eliminate_only: bool = False) -> tuple[int, ...]:
+    """Choose an order for independent complete documents before single-host CP padding.
+
+    Args:
+        lengths: Real document lengths. Every example must be independently supervised.
+        tokens_per_rank: Physical shard length, assuming Ulysses degree one.
+        ranks: Number of ranks in the fixed-width packed row.
+        eliminate_only: Require removal of all state edges or of the last through
+            rank. A shorter chain alone may leave the slowest full scan unchanged.
+
+    Returns:
+        Stable permutation. Pad the unused suffix independently at physical rank cuts.
+    """
+    lengths = tuple(lengths)
+    if not isinstance(eliminate_only, bool):
+        raise ValueError("eliminate_only must be a boolean")
+    if (not lengths or any(type(i) is not int or i <= 0 for i in (*lengths, tokens_per_rank, ranks))
+            or sum(lengths) > tokens_per_rank * ranks):
+        raise ValueError("Expected positive whole document lengths no larger in total than the packed row")
+    order = tuple(range(len(lengths)))
+    total = tokens_per_rank * ranks
+
+    def score(candidate):
+        cost = _cost(lengths, candidate, tokens_per_rank, total)
+        return cost.depth, cost.through, cost.rank_edges
+
+    best = base = score(order)
+    max_depth = min(1, base[0] - 1) if eliminate_only else base[0]
+    # Even perfectly aligned, one document needs ceil(length / shard) ranks.
+    if not base[0] or max(lengths) > (max_depth + 1) * tokens_per_rank:
+        return order
+    bounds = _load_bounds(lengths, order, tokens_per_rank, ranks)
+    chosen = order
+    starts = sorted(order, key=lambda i: -lengths[i])[:8]
+    candidates = [order[i:] + order[:i] for i in starts if i]
+    candidates.extend(_pack(lengths, order, tokens_per_rank, 144, flag) for flag in (False, True))
+    for permutation in candidates:
+        value = score(permutation)
+        if value >= best or value[0] > max_depth or any(a > b for a, b in zip(value, base)):
+            continue
+        load = _load_bounds(lengths, permutation, tokens_per_rank, ranks)
+        if all(a <= b for a, b in zip(load, bounds)):
+            best, chosen = value, permutation
+            if not best[0]:
+                break
+    return chosen

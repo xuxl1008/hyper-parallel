@@ -21,7 +21,7 @@ from unittest.mock import Mock, patch
 
 import torch
 
-from examples.torch.kda_cp.document_packing import plan_document_order
+from examples.torch.kda_cp.document_packing import plan_document_order, plan_guarded_order
 from examples.torch.kda_cp.packing import reorder_packed_window
 from hyper_parallel.components.modules.attention.kimi_delta_attention import cp_kimi_delta_attention as kda
 from hyper_parallel.components.modules.attention.kimi_delta_attention.document_exchange import packed_state_route
@@ -78,6 +78,17 @@ class TestDocumentPacking(TestCase):
                     self.assertLessEqual(after, before)
                 if _score(trial) == _score(original):
                     self.assertEqual(ids, tuple(range(len(ids))))
+
+    def test_eliminate_only(self):
+        """Require a local row or removal of the final interior state, including partial rows."""
+        for lengths, expected in [((1, 1, 7), 0), ((1, 1, 15), 1), ((1, 8, 9), 1), ((1, 1, 23), 3)]:
+            order = plan_guarded_order(lengths, tokens_per_rank=8, ranks=4, eliminate_only=True)
+            self.assertEqual(sorted(order), [0, 1, 2])
+            self.assertEqual(max(_crossings([lengths[i] for i in order], 8)), expected)
+            if expected == max(_crossings(lengths, 8)):
+                self.assertEqual(order, (0, 1, 2))
+        with self.assertRaises(ValueError):
+            plan_guarded_order([33], tokens_per_rank=8, ranks=4)
 
     def test_bad_rows(self):
         """Reject partial hosts, invalid sequence lengths and booleans."""

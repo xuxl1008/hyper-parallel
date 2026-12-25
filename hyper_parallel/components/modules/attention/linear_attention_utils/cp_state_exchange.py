@@ -22,6 +22,7 @@ reused by the Triton KDA protocol without importing either kernel backend.
 from __future__ import annotations
 from bisect import bisect_left
 from collections import deque
+from functools import lru_cache
 from typing import Any
 
 import torch
@@ -98,6 +99,13 @@ def _apply_state(state, transition, initial):
         return torch.matmul(transition.float(), initial.float()) + state
 
 
+@lru_cache(maxsize=128)
+def _gather_depth(documents, tokens):
+    """Use the same largest hop count on every rank, including isolated ranks."""
+    offsets = documents.offsets
+    return max((end - 1) // tokens - start // tokens for start, end in zip(offsets, offsets[1:]))
+
+
 class NativeStateAllGather:
     """Precreated communication metadata; gathered maps belong to each invocation."""
 
@@ -108,10 +116,10 @@ class NativeStateAllGather:
         self.group, self.rank, self.size = group, rank, size
 
     def gather_packed(self, packed: torch.Tensor) -> torch.Tensor:
-        """Gather [B,H,128,256] maps while preserving the independent sample axis.
+        """Gather [B,H,128,128] states or [B,H,128,256] maps, preserving the sample axis.
 
         Args:
-            packed: Contiguous local state and transition.
+            packed: Contiguous local state with an optional transition.
         """
         output = packed.new_empty((self.size * packed.shape[0], *packed.shape[1:]))
         dist.all_gather_into_tensor(output, packed, group=self.group)
@@ -180,6 +188,13 @@ class NativeStateExchange:
         self.sparse = None
         if getattr(executor, "protocol", None) == "alltoallv" and info is not None:
             self.sparse = executor.bind_sequence(info, state_shape=(batch_size, heads, 128, 128))
+        self.gather_depth = None
+        if (info is not None and self.sparse is None and isinstance(executor, NativeStateAllGather)
+                and self.size > 1 and self.width == self.size and batch_size == 1):
+            if info.length != local_length or info.start != self.rank * local_length or (
+                    info.global_offsets[-1] != local_length * self.size):
+                raise ValueError("Packed state AllGather requires equal contiguous shards in rank order.")
+            self.gather_depth = _gather_depth(info.documents, local_length)
         self.plans = (tuple(executor.directional_plan(info, local_length, reverse=reverse) for reverse in (False, True))
                       if self.is_rd else ())
 
@@ -224,6 +239,8 @@ class NativeStateExchange:
             return plan.shift_peers(plan.local_rank)[0] is not None
         if self.sparse is not None:
             return self.sparse.needs_summary(forward)
+        if self.gather_depth is not None:
+            return self.info.continues_next if forward else self.info.continues_previous
         return self.width > 1 or self.peer(forward, receiving=False) is not None
 
     def receive(self, reference: torch.Tensor, forward: bool) -> tuple[torch.Tensor | None, Any]:
@@ -346,18 +363,39 @@ class NativeStateExchange:
                 self._merge(ops, incoming, maps, count, rank, forward)
             return incoming.unsqueeze(0), None, None
         if self.width == self.size:
-            maps = self.executor.gather_packed(packed.reshape(self.batch_size, self.heads, 128, 256))
-            incoming = maps.new_zeros((self.batch_size, self.heads, 128, 128))
-            if count:
-                # The native merge has no sample axis. Each call scans ranks for
-                # one sample, without converting independent samples into heads.
-                for sample in range(self.batch_size):
-                    self._merge(ops, incoming[sample], maps[:, sample], count, self.rank, forward)
-            return incoming, None, None
+            return self._gather_entry(ops, packed, forward, count), None, None
         incoming, pending = reception
         if self.width > 1:
             return self._grouped_exchange(packed, incoming, pending, forward)
         return self._p2p_exchange(packed, incoming, pending, forward)
+
+    def _gather_entry(self, ops, packed, forward, count):
+        """Skip local-only traffic and omit transition columns for one-hop documents."""
+        if self.gather_depth == 0:
+            return None
+        if packed is None:
+            if self.needs_summary(forward):
+                raise ValueError("Missing an outgoing AllGather summary.")
+            # Ranks with no consumer must still contribute a matching collective row.
+            columns = 128 if self.gather_depth == 1 else 256
+            row = torch.zeros((self.batch_size, self.heads, 128, columns),
+                              dtype=torch.float32, device=self._state_device)
+        else:
+            row = packed.reshape(self.batch_size, self.heads, 128, 256)
+            if self.gather_depth == 1:
+                row = row[..., :128].contiguous()
+        maps = self.executor.gather_packed(row)
+        if self.gather_depth == 1:
+            # No document has an interior rank. Do not retain the full gather buffer.
+            source = self.rank - 1 if forward else self.rank + 1
+            return maps[source].clone() if count else None
+        incoming = maps.new_zeros((self.batch_size, self.heads, 128, 128))
+        if count:
+            # The native merge has no sample axis. Each call scans ranks for
+            # one sample, without converting independent samples into heads.
+            for sample in range(self.batch_size):
+                self._merge(ops, incoming[sample], maps[:, sample], count, self.rank, forward)
+        return incoming
 
     @staticmethod
     def _merge(ops, incoming, maps, count, rank, forward):
@@ -382,7 +420,7 @@ class NativeStateExchange:
             states = packed[..., :128].reshape(self.batch_size, self.heads, 128, 128).contiguous()
             if transfer and source is not None:
                 matrices = packed[..., 128:].reshape(self.batch_size, self.heads, 128, 128).contiguous()
-        handles, payloads = [], []
+        handles, payloads, deferred = [], [], []
         for index, (begin, end) in enumerate(self.head_ranges):
             if transfer:
                 self._finish_receive(incoming[:, begin:end], pending)
@@ -393,12 +431,17 @@ class NativeStateExchange:
                     incoming[:, begin:end] if matrices is not None else None).contiguous()
                 payloads.append(outgoing)
                 handles.append(dist.isend(outgoing, dst=self.ranks[destination], group=self.group))
-            self._finish_receive(incoming[:, begin:end], pending)
+            if pending is not None:
+                # A reset's outgoing packets all start at zero. Waiting here
+                # would let the previous document delay the next head packet.
+                deferred.append((incoming[:, begin:end], pending))
             # Posting every receive first can serialize send_i behind recv_i+1
             # on the same communication stream, defeating packet relay.
             if source is not None and index + 1 < len(self.head_ranges):
                 next_begin, next_end = self.head_ranges[index + 1]
                 pending = self._post_receive(incoming[:, next_begin:next_end], source)
+        for target, reception in deferred:
+            self._finish_receive(target, reception)
         return incoming, NativeStateSends(handles) if handles else None, payloads
 
     def _grouped_exchange(self, packed, incoming, pending, forward):

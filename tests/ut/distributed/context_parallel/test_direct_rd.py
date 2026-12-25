@@ -43,6 +43,31 @@ def _executor(rank, n):
 class TestScanSummaries(unittest.TestCase):
     """Check opt-in scans, independent document fragments and the cached adjoint."""
 
+    def test_direct_transport_submission(self):
+        """Feature: Direct RD transport selection.
+        Description: Use independent send and receive shapes with nonconsecutive global peers.
+        Expectation: Both requests are posted before waiting, and batch submission is opt-in.
+        """
+        executor = _executor(1, 3)
+        self.assertFalse(executor.exchange.batch_p2p)
+        executor.configure(None, early=False, shard_group=None, heads=1, batch_p2p=True)
+        self.assertTrue(executor.exchange.batch_p2p)
+        with self.assertRaisesRegex(ValueError, "batch_p2p"):
+            executor.configure(Mock(), early=False, shard_group=None, heads=1, batch_p2p=True)
+        requests = []
+        exchange = rd._RoundExchange.__new__(rd._RoundExchange)
+        exchange.device, exchange.peers = torch.device("cpu"), (3, 5, 7)
+        exchange.size, exchange.group, exchange.batch_p2p = 3, None, False
+
+        def post(tensor, group, **peer):
+            requests.append((peer, tensor.shape[-1]))
+            return Mock(wait=lambda: requests.append("done"))
+
+        with patch.object(rd.dist, "irecv", post), patch.object(rd.dist, "isend", post):
+            result = exchange(torch.ones(4), 2, 0, (2,))
+        self.assertEqual(result.shape, (2,))
+        self.assertEqual(requests, [({"src": 3}, 2), ({"dst": 7}, 4), "done", "done"])
+
     @staticmethod
     def _exchange(rank, batch=1):
         executor = _executor(rank, 3)

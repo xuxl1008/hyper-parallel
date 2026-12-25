@@ -19,6 +19,8 @@ from bisect import bisect_left, bisect_right
 from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import lru_cache
+from math import isfinite
+from statistics import quantiles
 from typing import Any
 
 import torch
@@ -67,17 +69,135 @@ def packed_state_route(documents: PackedDocumentInfo, length: int, group_size: i
     return "neighbor" if depth == 2 else "direct_rd"
 
 
+@lru_cache(maxsize=128)
+def _longest_chain(documents: PackedDocumentInfo, length: int) -> int:
+    """Count edges on the longest document, including fragments at both ends."""
+    offsets = documents.offsets
+    return max((end - 1) // length - start // length for start, end in zip(offsets, offsets[1:]))
+
+
+@dataclass(frozen=True)
+class HeadPacketSchedule:
+    """Offline calibration for one post-Ulysses shape and ordered state mesh.
+
+    Entry d gives the head packet count for a longest chain of d edges.
+    Supply identical tables on all ranks. Keep a single packet for absent or
+    one-hop chains and for depths outside the calibrated range.
+    """
+
+    heads: int
+    tokens: int
+    by_depth: tuple[int, ...]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.by_depth, tuple):
+            raise ValueError("Packet counts must be an immutable tuple")
+        values = (self.heads, self.tokens, *self.by_depth)
+        if any(type(n) is not int or n < 1 for n in values):
+            raise ValueError("Calibration dimensions and packet counts must be positive integers")
+        if self.by_depth[:2] != (1, 1) or max(self.by_depth) > self.heads:
+            raise ValueError("Expected one count per depth, starting with (1, 1) and bounded by local heads")
+
+    @classmethod
+    def calibrate(cls, heads: int, tokens: int, ranks: int, samples: dict[int, dict[int, list[float]]],
+                  margin: float = 0.005) -> HeadPacketSchedule:
+        """Build an offline schedule from paired measurements on one device mesh.
+
+        Args:
+            heads: Local heads after Ulysses.
+            tokens: Tokens per state rank.
+            ranks: State group size.
+            samples: Depth to packet count to positive, paired, slowest-rank times.
+                Include one packet at every measured depth and at least four repeats.
+            margin: Minimum fractional saving and tolerance for preferring fewer packets.
+
+        Returns:
+            A shared schedule. Only depths between measured anchors are interpolated.
+        """
+        if type(ranks) is not int or ranks < 2 or not 0 <= margin < 1:
+            raise ValueError("Expected at least two ranks and a fractional margin")
+        counts = [1] * ranks
+        gains = {}
+        for depth, curves in samples.items():
+            if type(depth) is not int or not 2 <= depth < ranks or 1 not in curves or len(curves[1]) < 4:
+                raise ValueError("Expected multi-hop samples paired with at least four single-packet measurements")
+            reference = curves[1]
+            gains[depth] = {}
+            if any(not isfinite(t) or t <= 0 for t in reference):
+                raise ValueError("Single-packet measurements must be finite and positive")
+            for packets, times in curves.items():
+                if (type(packets) is not int or not 1 <= packets <= heads or len(times) != len(reference)
+                        or any(not isfinite(t) or t <= 0 for t in times)):
+                    raise ValueError("Invalid packet count or unpaired timing samples")
+                savings = [1 - t / base for t, base in zip(times, reference)]
+                gains[depth][packets] = quantiles(savings, method="inclusive")[0]
+        anchors = sorted(gains)
+        for left, right in zip(anchors, anchors[1:]):
+            for depth in range(left + 1, right):
+                fraction = (depth - left) / (right - left)
+                gains[depth] = {k: (1 - fraction) * gains[left][k] + fraction * gains[right][k]
+                                for k in gains[left].keys() & gains[right].keys()}
+        for depth, scores in gains.items():
+            best = max(scores.values())
+            choice = min(k for k, saving in scores.items() if saving >= best - margin)
+            if scores[choice] > margin:
+                counts[depth] = choice
+        return cls(heads, tokens, tuple(counts))
+
+    def select(self, info: PackedSequenceInfo | None, heads: int) -> int:
+        """Choose once per invocation from the global row, never from local fragment lengths.
+
+        Args:
+            info: Packed state-group metadata after any Ulysses exchange.
+            heads: Number of local heads in this invocation.
+        """
+        if (info is None or heads != self.heads or info.length != self.tokens
+                or info.global_offsets[-1] != self.tokens * len(self.by_depth)):
+            return 1
+        return self.by_depth[_longest_chain(info.documents, self.tokens)]
+
+
 @dataclass(frozen=True)
 class DocumentExchange:
     """Experimental packed scan. Choose the same method and policy across the state group."""
 
     method: str
     policy: bool | str = "auto"
+    packet_schedule: HeadPacketSchedule | None = None
+    odd_edge_group: Any = None
+    p2p_group: Any = None
+    prioritize_first_hop: bool = False
+    # Each rank owns its own published state. No group leader packs multiple ranks.
+    width = 1
 
     def __post_init__(self):
         if self.method not in ("neighbor", "sparse", "wide"):
             raise ValueError("Expected neighbor, sparse or wide KDA document exchange")
+        if not isinstance(self.prioritize_first_hop, bool):
+            raise ValueError("prioritize_first_hop must be a boolean")
+        if self.method != "neighbor" and (
+                self.odd_edge_group is not None or self.p2p_group is not None or self.prioritize_first_hop):
+            raise ValueError("P2P groups and first-hop ordering apply only to neighbor exchange")
+        if self.packet_schedule is not None and (
+                self.method != "neighbor" or not isinstance(self.packet_schedule, HeadPacketSchedule)):
+            raise ValueError("HeadPacketSchedule applies only to neighbor exchange")
         endpoint_cut(None, self.policy)
+
+    def edge_groups(self, exchange: Any, path: DocumentPath) -> tuple[Any, Any]:
+        """Resolve the two neighboring edges in local mesh order, independent of scan direction."""
+        primary = exchange.group if self.p2p_group is None else self.p2p_group
+        alternate = self.odd_edge_group
+        if alternate is not None and alternate is primary:
+            raise ValueError("The odd edge group must differ from the primary P2P group")
+        for group in (self.p2p_group, alternate):
+            if group is not None and tuple(dist.get_process_group_ranks(group)) != exchange.ranks:
+                raise ValueError("P2P groups must have the ordered state mesh ranks")
+        if alternate is None:
+            return primary, primary
+        # The same local edge index must be used by both endpoints in both directions.
+        use_odd_recv = path.sources and min(exchange.rank, path.sources[-1]) % 2
+        use_odd_send = path.destinations and min(exchange.rank, path.destinations[0]) % 2
+        return (alternate if use_odd_recv else primary, alternate if use_odd_send else primary)
 
     def relay(self, exchange: Any, forward: bool, reference: torch.Tensor) -> _Transaction:
         """Allocate buffers owned by just this direction of one invocation.
@@ -148,12 +268,21 @@ class _Transaction:
         self.path = document_path(exchange.info, exchange.rank, exchange.size, forward)
         self.method = exchange.executor.method
         self.ranks, self.group = exchange.ranks, exchange.group
+        self.recv_group, self.send_group = exchange.executor.edge_groups(exchange, self.path)
+        # Only a reset decouples the incoming and outgoing documents. Prefer a
+        # first hop over a later hop, breaking first-hop ties by local edge parity.
+        self.send_first = bool(
+            exchange.executor.prioritize_first_hop and self.path.sources and self.path.destinations
+            and not self.path.through
+            and (len(self.path.sources) > 1 or min(exchange.rank, self.path.destinations[0]) % 2 == 0)
+        )
         self.heads = exchange.heads
         self.spec = dict(device=reference.device, dtype=torch.float32)
         self.shape = (1, self.heads, 128, 128)
+        self.head_ranges = exchange.head_ranges
         self.pending, self.matrices = [], {}
         self.packet = self.result = self.entry = self.matrix = None
-        self.handle = None
+        self.gather_handle = self.recv_handle = None
 
     @staticmethod
     def scope():
@@ -166,7 +295,39 @@ class _Transaction:
 
     def offer(self):
         if self.method == "neighbor" and self.path.sources:
-            self.entry = self._post(self.path.sources[-1])
+            self.entry = torch.empty(self.shape, **self.spec)
+            if not self.send_first:
+                self._post_neighbor(0)
+
+    def _post_neighbor(self, index):
+        begin, end = self.head_ranges[index]
+        src = self.ranks[self.path.sources[-1]]
+        self.recv_handle = dist.irecv(self.entry[:, begin:end], src=src, group=self.recv_group)
+
+    def _publish_neighbor(self, state, matrix):
+        # A packed row has physical batch one. Receive straight into contiguous head views.
+        outgoing = state.float().contiguous() if self.path.destinations else None
+        self.packet = []
+        for index, (begin, end) in enumerate(self.head_ranges):
+            if self.path.through:
+                self.recv_handle.wait()
+                self.recv_handle = None
+            if outgoing is not None:
+                piece = outgoing[:, begin:end]
+                if self.path.through:
+                    piece = _apply(matrix[:, begin:end], self.entry[:, begin:end], piece)
+                self.packet.append(piece)
+                dst = self.ranks[self.path.destinations[0]]
+                self.pending.append(dist.isend(piece, dst=dst, group=self.send_group))
+            if self.send_first:
+                self._post_neighbor(index)
+            if self.recv_handle is not None:
+                # After a reset the input belongs to another document. Wait only at consumption.
+                self.pending.append(self.recv_handle)
+                self.recv_handle = None
+            # On a shared HCCL stream, posting receive i+1 first can hold back send i.
+            if self.path.sources and not self.send_first and index + 1 < len(self.head_ranges):
+                self._post_neighbor(index + 1)
 
     def _join(self):
         for work in self.pending:
@@ -179,20 +340,14 @@ class _Transaction:
         if self.path.through != (matrix is not None):
             raise ValueError("Exactly the non-reset interior ranks need an affine transition")
         if self.method == "neighbor":
-            if self.path.destinations:
-                self.packet = state.float().contiguous()
-                if self.path.through:
-                    self._join()
-                    self.packet = _apply(matrix, self.entry, self.packet)
-                dst = self.ranks[self.path.destinations[0]]
-                self.pending.append(dist.isend(self.packet, dst=dst, group=self.group))
+            self._publish_neighbor(state, matrix)
             return
         row = state.float().contiguous() if self.path.destinations else torch.zeros(self.shape, **self.spec)
         if self.method == "wide":
             row = torch.cat((row, matrix if matrix is not None else torch.zeros_like(row)), dim=0)
         self.packet = row
         self.result = row.new_empty((len(self.ranks) * row.shape[0], *row.shape[1:]))
-        self.handle = dist.all_gather_into_tensor(self.result, row, group=self.group, async_op=True)
+        self.gather_handle = dist.all_gather_into_tensor(self.result, row, group=self.group, async_op=True)
         if self.method == "sparse":
             # All ranks enqueue the same collective first. Only consumers past the
             # first incoming fragment need a matrix, in their actual scan order.
@@ -203,8 +358,8 @@ class _Transaction:
                     self.pending.append(dist.isend(self.matrix, dst=self.ranks[dst], group=self.group))
 
     def consume(self):
-        if self.handle is not None:
-            self.handle.wait()
+        if self.gather_handle is not None:
+            self.gather_handle.wait()
         self._join()
         if self.method == "neighbor" or not self.path.sources:
             return self.entry
@@ -314,8 +469,10 @@ def document_scan(exchange: Any, scale: float, bound: float, inputs: tuple) -> t
         bound: Safe gate bound.
         inputs: Token tensors followed by A_log and dt_bias.
     """
-    if exchange.info is None or exchange.size < 2 or exchange.batch_size != 1 or len(exchange.head_ranges) != 1:
-        raise ValueError("Document exchange requires a packed single batch, one state packet and a CP mesh")
+    if exchange.info is None or exchange.size < 2 or exchange.batch_size != 1:
+        raise ValueError("Document exchange requires a packed single batch and a CP mesh")
+    if exchange.executor.method != "neighbor" and len(exchange.head_ranges) != 1:
+        raise ValueError("Document AllGather requires a single state packet")
     cut = endpoint_cut(exchange.info, exchange.executor.policy)
     if cut is not None:
         return split_endpoints(exchange, cut, scale, bound, inputs)

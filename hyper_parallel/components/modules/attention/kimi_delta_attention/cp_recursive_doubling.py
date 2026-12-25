@@ -34,6 +34,9 @@ _INITIALIZED_RD_GROUPS: WeakSet = WeakSet()
 class _RoundExchange:
     """Keep immutable payload alive until send completion; outputs belong to the call."""
 
+    # Cached RD retains its existing transport. Direct RD overrides this per group.
+    batch_p2p = True
+
     def __init__(self, group: Any, rank: int, ranks: tuple[int, ...]) -> None:
         """Resolve ordered peers and the process group's protocol device."""
         if not ranks or len(set(ranks)) != len(ranks) or not 0 <= rank < len(ranks):
@@ -62,6 +65,17 @@ class _RoundExchange:
         """
         output = self._prepare_receive(payload, destination, source, receive_shape)
         if source is None and destination is None:
+            return output
+        if not self.batch_p2p:
+            # Direct RD edges are acyclic in each direction. Post both peers before
+            # waiting and retain the send tensor until its work has completed.
+            handles = []
+            if source is not None:
+                handles.append(dist.irecv(output, src=self.peers[source], group=self.group))
+            if destination is not None:
+                handles.append(dist.isend(payload, dst=self.peers[destination], group=self.group))
+            for handle in handles:
+                handle.wait()
             return output
         operations = []
         if source is not None:

@@ -569,6 +569,100 @@ class _WaitHandle:
         return self.value
 
 
+def _balanced_full(events: list[str]) -> tuple:
+    """Observe a Full layer through managed Indexer and compressor calls."""
+    torch.manual_seed(11)
+    source = _Source()
+    source.is_index_source = True
+    indexer = _IndexerSource()
+    indexer.owns_key = True
+    source.indexer = CSA2Indexer(indexer, apply_rope=_apply_v41_rope)
+    layer = _GatherCSA2(source, replace_indexer=False, indexer_load_balance="zigzag")
+    layer.compressor = _Compressor()
+    counter = _bind_gather(layer)
+
+    def launch(qr, weights, embeddings, lengths, prepared_batch):
+        """Stand in for a row-preserving worker dispatch."""
+        del lengths, prepared_batch
+        events.append("dispatch")
+        return _WaitHandle((qr.detach(), weights, *embeddings))
+
+    def select(prepared, key, key_plan):
+        """Return valid IDs without initializing HCCL."""
+        del prepared, key, key_plan
+        events.append("return")
+        return _WaitHandle(torch.zeros(SEQUENCE, 2, dtype=torch.int32))
+
+    layer.indexer.register_forward_pre_hook(lambda *_: events.append("indexer"))
+    layer.compressor.register_forward_pre_hook(lambda *_: events.append("compress"))
+    layer.indexer.wk.register_forward_pre_hook(lambda *_: events.append("key"))
+    layer.indexer._launch_selection = launch
+    layer.indexer._select_dispatched = select
+    layer.indexer.enable_selection_exclude()
+    return layer, _inputs(), counter
+
+
+def test_balanced_full_overlaps_dispatch_with_compression_and_replays_once() -> None:
+    """Dispatch precedes local compression, with the same output and gradients as serial execution."""
+    before, after = [], []
+    original, inputs, gathers = _balanced_full(before)
+    loss, grad = _run(original, _CountingState(), gathers, inputs)
+    assert before == ["compress", "indexer", "dispatch", "key", "return"]
+
+    early, inputs, gathers = _balanced_full(after)
+    early.enable_early_indexer_dispatch()
+    state = _CountingState()
+    actual, dx = _checkpointed_run(early, state, gathers, inputs)
+    assert after[:5] == ["indexer", "dispatch", "compress", "key", "return"]
+    assert after.count("dispatch") == after.count("return") == 1
+    assert after.count("compress") == 2
+    assert not early._can_defer_compression(object())
+    rejected = SimpleNamespace(for_ratio=lambda _: SimpleNamespace(worker_route=None))
+    assert not early._can_defer_compression(None, rejected)
+    assert all(count == 1 for count in _snapshot(state).values())
+    assert actual == loss
+    torch.testing.assert_close(dx, grad, rtol=0, atol=0)
+    torch.testing.assert_close(early.compressor.wkv.weight.grad, original.compressor.wkv.weight.grad, rtol=0, atol=0)
+
+
+def test_worker_partial_rope_preserves_owner_and_projection() -> None:
+    """Only an eligible detached worker projection may consume the in-place kernel."""
+    source = _IndexerSource()
+    source.head_dim = 128
+    source.q_b_proj = nn.Linear(HIDDEN, HEADS * 128, bias=False).bfloat16()
+    indexer = CSA2Indexer(source, apply_rope=_apply_v41_rope)
+    qr = torch.randn(1, SEQUENCE, HIDDEN, dtype=torch.bfloat16)
+    cos, sin = torch.randn(2, 1, SEQUENCE, 32).unbind()
+    original = indexer._project_worker_index_query(qr, cos, sin, SEQUENCE)
+    calls, projections = [], []
+
+    def op(query, c, s, *, rotary_mode, partial_slice):
+        assert not torch.is_grad_enabled()
+        assert query.shape == (SEQUENCE, HEADS, 1, 128)
+        assert rotary_mode == "interleave" and partial_slice == [64, 128]
+        assert c.shape == s.shape == (SEQUENCE, 1, 1, 64)
+        assert query.data_ptr() != projections[0].data_ptr()
+        calls.append(True)
+        rotated = _apply_v41_rope(query.view(1, SEQUENCE, HEADS, 128),
+                                  c.view(1, SEQUENCE, 64)[..., ::2], s.view(1, SEQUENCE, 64)[..., ::2],
+                                  unsqueeze_dim=2)
+        query.copy_(rotated.view_as(query))
+
+    indexer.set_worker_partial_rotary_mul(op)
+    handle = indexer.q_b_proj.register_forward_hook(lambda _m, _a, output: projections.append(output))
+    fused = indexer._project_worker_index_query(qr, cos, sin, SEQUENCE)
+    handle.remove()
+    torch.testing.assert_close(fused, original, rtol=0, atol=0)
+    torch.testing.assert_close(projections[0], indexer.q_b_proj(qr), rtol=0, atol=0)
+    owner = indexer._project_index_query(qr, cos, sin)
+    owner.float().sum().backward()
+    assert indexer.q_b_proj.weight.grad is not None
+    indexer._project_worker_index_query(qr, cos.bfloat16(), sin.bfloat16(), SEQUENCE)
+    indexer.set_worker_partial_rotary_mul(None)
+    indexer._project_worker_index_query(qr, cos, sin, SEQUENCE)
+    assert len(calls) == 1
+
+
 class _CPSelectionReplayProbe(_CPIndexer):
     """Exercise the CP launch, result transfer, and wait exclusion regions."""
 

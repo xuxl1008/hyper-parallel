@@ -224,6 +224,29 @@ decision = planned.for_ratio(2).decision
 是否采用、交换次数和每个物理 rank 对应的逻辑 worker 编号。空置换表示原顺序。
 预筛拒绝时两项候选峰值为空。未使用新选项或仅执行 SWA 时 `decision` 为 `None`。
 
+`min_saved_pairs_per_query` 是总削峰要求。低秩输入宽度 `d_q` 可作为设置该值的参考尺度。
+一次额外的 worker Index Q 矩阵乘法按点积算量折合每行 `d_q` 对。Index K 尚未就绪时，
+worker 投影可以与它的通信重叠，主 KV 也可能推迟层末汇合。配置中的倍数不代表投影的
+实际耗时或暴露比例。规划器只比较一次总削峰要求，不会在此基础上再次扣除投影。
+
+### 可选的前向调度与 worker 旋转
+
+训练前在同一 CP 组中配置一致的选项。下例中的 `attention` 是绑定 CP 的 CSA2 实现，
+`inplace_partial_rotary_mul` 为已安装、已在目标设备验证的原地旋转函数。
+
+```python
+attention.enable_early_indexer_dispatch(True)
+if attention.is_index_source:
+    attention.indexer.set_worker_partial_rotary_mul(inplace_partial_rotary_mul)
+```
+
+- 提前分发只作用于实际使用 worker、同层生成两路 bank 且无需跨卡补块的 Full 层。
+  在 worker 输入提交后执行本地压缩，维持 Index K、主 KV 和 ID 的通信顺序。
+  传 `False` 恢复默认顺序。未通过均衡筛选时维持 owner 路径。
+- 旋转选项只处理无梯度的 worker 投影。支持单批 BF16、头维 128、尾部 64 维交错旋转、
+  FP32 的 32 维 cos/sin 常量。用独立缓冲区保护原投影，对其他输入和 QAT 继续使用原实现。
+  设置为 `None` 关闭。owner 和 Index K 的梯度路径不变。
+
 ## 适用组合
 
 Index K A2AV 当前面向普通因果选择，candidate pool 与量化 Index K cache 不在该路径的支持范围。

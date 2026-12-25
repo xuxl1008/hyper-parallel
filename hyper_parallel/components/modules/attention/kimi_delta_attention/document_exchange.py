@@ -164,16 +164,40 @@ class DocumentExchange:
     method: str
     policy: bool | str = "auto"
     packet_schedule: HeadPacketSchedule | None = None
+    odd_edge_group: Any = None
+    p2p_group: Any = None
+    prioritize_first_hop: bool = False
     # Each rank owns its own published state. No group leader packs multiple ranks.
     width = 1
 
     def __post_init__(self):
         if self.method not in ("neighbor", "sparse", "wide"):
             raise ValueError("Expected neighbor, sparse or wide KDA document exchange")
+        if not isinstance(self.prioritize_first_hop, bool):
+            raise ValueError("prioritize_first_hop must be a boolean")
+        if self.method != "neighbor" and (
+                self.odd_edge_group is not None or self.p2p_group is not None or self.prioritize_first_hop):
+            raise ValueError("P2P groups and first-hop ordering apply only to neighbor exchange")
         if self.packet_schedule is not None and (
                 self.method != "neighbor" or not isinstance(self.packet_schedule, HeadPacketSchedule)):
             raise ValueError("HeadPacketSchedule applies only to neighbor exchange")
         endpoint_cut(None, self.policy)
+
+    def edge_groups(self, exchange: Any, path: DocumentPath) -> tuple[Any, Any]:
+        """Resolve the two neighboring edges in local mesh order, independent of scan direction."""
+        primary = exchange.group if self.p2p_group is None else self.p2p_group
+        alternate = self.odd_edge_group
+        if alternate is not None and alternate is primary:
+            raise ValueError("The odd edge group must differ from the primary P2P group")
+        for group in (self.p2p_group, alternate):
+            if group is not None and tuple(dist.get_process_group_ranks(group)) != exchange.ranks:
+                raise ValueError("P2P groups must have the ordered state mesh ranks")
+        if alternate is None:
+            return primary, primary
+        # The same local edge index must be used by both endpoints in both directions.
+        use_odd_recv = path.sources and min(exchange.rank, path.sources[-1]) % 2
+        use_odd_send = path.destinations and min(exchange.rank, path.destinations[0]) % 2
+        return (alternate if use_odd_recv else primary, alternate if use_odd_send else primary)
 
     def relay(self, exchange: Any, forward: bool, reference: torch.Tensor) -> _Transaction:
         """Allocate buffers owned by just this direction of one invocation.
@@ -244,6 +268,14 @@ class _Transaction:
         self.path = document_path(exchange.info, exchange.rank, exchange.size, forward)
         self.method = exchange.executor.method
         self.ranks, self.group = exchange.ranks, exchange.group
+        self.recv_group, self.send_group = exchange.executor.edge_groups(exchange, self.path)
+        # Only a reset decouples the incoming and outgoing documents. Prefer a
+        # first hop over a later hop, breaking first-hop ties by local edge parity.
+        self.send_first = bool(
+            exchange.executor.prioritize_first_hop and self.path.sources and self.path.destinations
+            and not self.path.through
+            and (len(self.path.sources) > 1 or min(exchange.rank, self.path.destinations[0]) % 2 == 0)
+        )
         self.heads = exchange.heads
         self.spec = dict(device=reference.device, dtype=torch.float32)
         self.shape = (1, self.heads, 128, 128)
@@ -264,12 +296,13 @@ class _Transaction:
     def offer(self):
         if self.method == "neighbor" and self.path.sources:
             self.entry = torch.empty(self.shape, **self.spec)
-            self._post_neighbor(0)
+            if not self.send_first:
+                self._post_neighbor(0)
 
     def _post_neighbor(self, index):
         begin, end = self.head_ranges[index]
         src = self.ranks[self.path.sources[-1]]
-        self.recv_handle = dist.irecv(self.entry[:, begin:end], src=src, group=self.group)
+        self.recv_handle = dist.irecv(self.entry[:, begin:end], src=src, group=self.recv_group)
 
     def _publish_neighbor(self, state, matrix):
         # A packed row has physical batch one. Receive straight into contiguous head views.
@@ -285,13 +318,15 @@ class _Transaction:
                     piece = _apply(matrix[:, begin:end], self.entry[:, begin:end], piece)
                 self.packet.append(piece)
                 dst = self.ranks[self.path.destinations[0]]
-                self.pending.append(dist.isend(piece, dst=dst, group=self.group))
+                self.pending.append(dist.isend(piece, dst=dst, group=self.send_group))
+            if self.send_first:
+                self._post_neighbor(index)
             if self.recv_handle is not None:
                 # After a reset the input belongs to another document. Wait only at consumption.
                 self.pending.append(self.recv_handle)
                 self.recv_handle = None
             # On a shared HCCL stream, posting receive i+1 first can hold back send i.
-            if self.path.sources and index + 1 < len(self.head_ranges):
+            if self.path.sources and not self.send_first and index + 1 < len(self.head_ranges):
                 self._post_neighbor(index + 1)
 
     def _join(self):

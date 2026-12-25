@@ -20,6 +20,9 @@ from unittest.mock import Mock, patch
 import torch
 import torch.distributed as dist
 
+from hyper_parallel.components.modules.attention.kimi_delta_attention.cp_kimi_delta_attention import (
+    CPKimiDeltaAttentionModule,
+)
 from hyper_parallel.components.modules.attention.kimi_delta_attention.document_exchange import (
     DocumentExchange, HeadPacketSchedule, document_path,
 )
@@ -91,6 +94,128 @@ class TestDocumentExchange(TestCase):
                 self.assertEqual(sorted(completed), [0, 0, 0, 4, 4, 4])
                 self.assertEqual([v.size(1) for v in sends], [1, 2, 2])
                 self.assertTrue(torch.equal(torch.cat(sends, dim=1), state * (4 if through else 1)))
+
+    def test_neighbor_edge_groups(self):
+        """Feature: A second communication group on single-queue backends.
+        Description: Check edge parity on an ordered mesh with nonadjacent global ranks.
+        Expectation: The same adjacent pair chooses the same group in either scan direction.
+        """
+        even, odd = object(), object()
+        ranks = (0, 2, 4, 6)
+        mesh = SimpleNamespace(rank_list=ranks, get_group=lambda: even, size=lambda: 4)
+        with self.assertRaises(ValueError):
+            DocumentExchange("wide", odd_edge_group=odd)
+        executor = DocumentExchange("neighbor", odd_edge_group=odd)
+        state = torch.empty(1, 5, 128, 128)
+        for rank in range(4):
+            mesh.get_local_rank = Mock(return_value=rank)
+            info = PackedSequenceInfo((0, 6, 10, 16), rank * 4, rank * 4 + 4)
+            exchange = NativeStateExchange(mesh, executor, info, 4, 5, 3)
+            for forward in (True, False):
+                with patch.object(dist, "get_process_group_ranks", return_value=ranks):
+                    relay = executor.relay(exchange, forward, state)
+                with patch.object(dist, "irecv") as receive, patch.object(dist, "isend") as send:
+                    relay.offer()
+                    relay.publish(state if relay.path.destinations else None)
+                    relay.consume()
+                for op, step in ((receive, -1), (send, 1)):
+                    peer = rank + step * (1 if forward else -1)
+                    self.assertEqual(op.call_count, 3 if 0 <= peer < 4 else 0)
+                    for call in op.call_args_list:
+                        self.assertIs(call.kwargs["group"], odd if min(rank, peer) % 2 else even)
+            with patch.object(dist, "get_process_group_ranks", return_value=ranks[::-1]), self.assertRaises(ValueError):
+                executor.relay(exchange, True, state)
+
+    def test_bind_document_groups(self):
+        """Feature: Configure KDA communication separately from the state mesh.
+        Description: Exercise the public binding with and without caller-owned process groups.
+        Expectation: P2P retains both handles. AllGather rejects them and preserves its original binding.
+        """
+        module = SimpleNamespace(backend="ascendc", state_mesh=object(), state_cp_method="p2p",
+                                 local_state_mode="single", p2p_head_chunks=4)
+        primary, odd = object(), object()
+        bind = CPKimiDeltaAttentionModule.bind_document_exchange
+        bind(module, p2p_group=primary, odd_edge_group=odd, prioritize_first_hop=True)
+        self.assertTrue(module.state_cp.prioritize_first_hop)
+        self.assertIs(module.state_cp.p2p_group, primary)
+        self.assertIs(module.state_cp.odd_edge_group, odd)
+        bind(module)
+        self.assertIsNone(module.state_cp.p2p_group)
+        self.assertIsNone(module.state_cp.odd_edge_group)
+        self.assertFalse(module.state_cp.prioritize_first_hop)
+        module.state_cp_method = "allgather"
+        module.p2p_head_chunks = 1
+        bind(module)
+        saved = module.state_cp
+        with self.assertRaises(ValueError):
+            bind(module, p2p_group=primary)
+        self.assertIs(saved, module.state_cp)
+
+    def test_neighbor_dedicated_groups(self):
+        """Feature: Explicit P2P groups with the same members as a sharding group.
+        Description: Send and receive on distinct neighboring edges in both directions.
+        Expectation: Neither direction uses the default group. Mismatched groups are rejected.
+        """
+        default, primary, alternate = object(), object(), object()
+        ranks = (0, 2, 4)
+        mesh = SimpleNamespace(rank_list=ranks, get_group=lambda: default, size=lambda: 3, get_local_rank=lambda: 1)
+        info = PackedSequenceInfo((0, 6, 12), 4, 8)
+        state = torch.empty(1, 5, 128, 128)
+        with self.assertRaises(ValueError):
+            DocumentExchange("sparse", p2p_group=primary)
+        for odd in (alternate, None, primary):
+            executor = DocumentExchange("neighbor", p2p_group=primary, odd_edge_group=odd)
+            exchange = NativeStateExchange(mesh, executor, info, 4, 5, 3)
+            with patch.object(dist, "get_process_group_ranks", return_value=ranks):
+                if odd is primary:
+                    with self.assertRaises(ValueError):
+                        executor.relay(exchange, True, state)
+                    continue
+                for forward in (True, False):
+                    relay = executor.relay(exchange, forward, state)
+                    left, right = primary, alternate if odd is not None else primary
+                    self.assertIs(relay.recv_group, left if forward else right)
+                    self.assertIs(relay.send_group, right if forward else left)
+            with patch.object(dist, "get_process_group_ranks", return_value=ranks[::-1]), self.assertRaises(ValueError):
+                executor.relay(exchange, True, state)
+
+    def test_neighbor_first_hop_order(self):
+        """Feature: Reorder independent transfers at a real reset.
+        Description: Exercise both scan directions, even and odd local edges and a later incoming hop.
+        Expectation: Each packet follows the chosen order. Through ranks always receive first.
+        """
+        with self.assertRaises(ValueError):
+            DocumentExchange("wide", prioritize_first_hop=True)
+        with self.assertRaises(ValueError):
+            DocumentExchange("neighbor", prioritize_first_hop="false")
+        ranks = (0, 2, 4, 6, 8)
+        state = torch.zeros(1, 5, 128, 128)
+        for rank, offsets, forward, first in (
+            (1, (0, 6, 10, 20), True, False),
+            (1, (0, 6, 10, 20), False, True),
+            (2, (0, 6, 10, 14, 20), True, True),
+            (2, (0, 6, 10, 14, 20), False, False),
+            (3, (0, 14, 20), True, True),
+            (2, (0, 10, 20), False, True),
+            (2, (0, 20), True, False),
+        ):
+            mesh = SimpleNamespace(rank_list=ranks, get_group=lambda: object(), size=lambda: 5,
+                                   get_local_rank=Mock(return_value=rank))
+            info = PackedSequenceInfo(offsets, rank * 4, rank * 4 + 4)
+            for enabled in (False, True):
+                executor = DocumentExchange("neighbor", prioritize_first_hop=enabled)
+                relay = executor.relay(NativeStateExchange(mesh, executor, info, 4, 5, 3), forward, state)
+                ops = Mock()
+                with patch.object(dist, "irecv", ops.recv), patch.object(dist, "isend", ops.send):
+                    relay.offer()
+                    if relay.path.through:
+                        relay.entry.zero_()
+                    relay.publish(state, state if relay.path.through else None)
+                    relay.consume()
+                order = ["send", "recv"] if enabled and first else ["recv", "send"]
+                self.assertEqual([call[0] for call in ops.method_calls], order * 3)
+                self.assertEqual(ops.recv.return_value.wait.call_count, 3)
+                self.assertEqual(ops.send.return_value.wait.call_count, 3)
 
     def test_exhaustive(self):
         """Feature: Sparse routing under arbitrary real resets.

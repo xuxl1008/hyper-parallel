@@ -226,7 +226,8 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
             self.state_cp = PullState(arena, batch_reset=batch_reset)
 
     def bind_document_exchange(self, *, sparse_transitions: bool = True, policy: bool | str = "auto",
-                               packet_schedule: HeadPacketSchedule | None = None) -> None:
+                               packet_schedule: HeadPacketSchedule | None = None, odd_edge_group: Any = None,
+                               p2p_group: Any = None, prioritize_first_hop: bool = False) -> None:
         """Opt in to packed Ascend C training on an ordered state mesh.
 
         P2P uses p2p_head_chunks to packetize ready states, leaving Prepare and local
@@ -239,6 +240,15 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
                 or "three" to separate the independent body.
             packet_schedule: Identical offline packet table on every P2P rank. Requires
                 p2p_head_chunks=1. A different sequence length falls back to one packet.
+            odd_edge_group: Optional caller-owned second group in the same state rank order.
+                Reuse it across layers on backends serializing both neighbors on one queue.
+                Configure it on every rank before training. The layer never creates groups.
+            p2p_group: Optional caller-owned primary P2P group with the state mesh rank order.
+                Pass it directly to isolate traffic from a sharding group with the same ranks.
+                Without an odd edge group, all edges use the primary group.
+            prioritize_first_hop: At document cuts, send before receiving when the outgoing
+                first hop precedes the incoming hop by depth and then local edge parity.
+                This can shorten waits on a shared queue. It does not isolate the two edges.
         """
         if (self.backend != "ascendc" or self.state_mesh is None or self.local_state_mode != "single"
                 or self.state_cp_method not in ("p2p", "allgather")):
@@ -253,7 +263,8 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
                 or packet_schedule.heads != self.num_v_heads // self.ulysses_size
                 or len(packet_schedule.by_depth) != self.state_size):
             raise ValueError("Expected a packet schedule matching state group and heads without manual splitting")
-        self.state_cp = DocumentExchange(method, policy, packet_schedule)
+        self.state_cp = DocumentExchange(method, policy, packet_schedule, odd_edge_group=odd_edge_group,
+                                         p2p_group=p2p_group, prioritize_first_hop=prioritize_first_hop)
 
     def bind_direct_rd(self, transport: DirectTransport | None = None, *, early: bool = False,
                        shard_group: Any = None, document_routing: bool = False,

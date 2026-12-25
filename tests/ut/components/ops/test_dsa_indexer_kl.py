@@ -69,6 +69,35 @@ class TestDsaIndexerKlPrecision(unittest.TestCase):
                 for tensor, gradient in ((query, 2), (key, 3), (weights, 5)):
                     torch.testing.assert_close(tensor.grad, torch.full_like(tensor, gradient * 0.7))
 
+    def test_stable_scalar_single_head_gather(self) -> None:
+        """Check noncontiguous K/ID views, invalid interior IDs, repeats and right-aligned causality."""
+        for heads in (1, 2):
+            with self.subTest(heads=heads):
+                key = torch.randn(11, heads, 6)[1::2, :, ::2]
+                ids = torch.tensor([[4, -1, 0, 2, 7, 0], [1, 3, 2, 3, 4, 4]], dtype=torch.int32)
+                ids = ids[:, None, ::2].expand(-1, heads, -1)
+                end = torch.tensor([2, 4])
+                reference = implementation.selected_packed_keys(key, ids, causal_end=end)
+                with torch.no_grad():
+                    result = implementation._selected_kl_keys(key, ids, causal_end=end)
+                torch.testing.assert_close(result, reference, rtol=0, atol=0)
+
+    def test_short_document_read_addresses_are_masked(self) -> None:
+        """Use a full invalid row, interior holes and repeated real keys without mutating TopK."""
+        ids = torch.tensor([[[-1, 0, -1, 2, 2, 8]], [[1, -1, 0, -1, 1, 2]]], dtype=torch.int32)
+        original = ids.clone()
+        key = torch.randn(3, 1, 4)
+        end = torch.tensor([-1, 1])
+        with torch.no_grad():
+            actual, valid = implementation._selected_kl_keys(key, ids, causal_end=end)
+        expected, mask = implementation.selected_packed_keys(key, ids, causal_end=end)
+        self.assertTrue(torch.equal(mask, valid))
+        self.assertTrue(torch.equal(actual[valid], expected[mask]))
+        self.assertTrue(torch.equal(ids, original))
+        with torch.enable_grad():
+            result = implementation._selected_kl_keys(key.requires_grad_(), ids, causal_end=end)
+        torch.testing.assert_close(result, (expected, mask), rtol=0, atol=0)
+
     def test_native_forward_and_gradients(self) -> None:
         """Check outputs, all differentiable arguments, discrete metadata and input immutability."""
         for dtype in (torch.float32, torch.float16, torch.bfloat16):

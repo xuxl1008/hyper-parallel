@@ -56,6 +56,7 @@ class IndexKeyPlan:
             to reject incompatible consumers of a shared source bank.
         gradient: Original-owner KL reverse route and its offset within the compact
             bank; balanced selection-only rows do not allocate reverse payloads.
+        balanced: Whether the effective layout needs a separate worker view.
     """
 
     dispatch: SequenceDispatchRoute
@@ -64,6 +65,7 @@ class IndexKeyPlan:
     global_length: int
     signature: tuple
     gradient: SequenceDispatchGradient
+    balanced: bool = False
 
     @lru_cache(maxsize=128)
     def map_segments(self, segments: tuple) -> tuple:
@@ -172,13 +174,12 @@ def _zigzag_key_route(lengths: tuple, boundaries: tuple, keys: tuple, owners: tu
     return sends, requested, needs_exchange
 
 
-def _requested_prefixes(boundaries: tuple, keys: tuple, owner_route: SequenceDispatchRoute,
+def _requested_prefixes(boundaries: tuple, keys: tuple, local: int, owner_end: int,
                         tasks: tuple, rank: int, ratio: int) -> tuple:
     """Keep the longest prefix per document for local KL and worker selection."""
-    local = boundaries[-1] // len(owner_route.input_splits)
     first = bisect_right(boundaries, rank * local) - 1
     last = bisect_left(boundaries, (rank + 1) * local)
-    ends = {doc: min(keys[doc + 1], owner_route.global_end) for doc in range(first, last)}
+    ends = {doc: min(keys[doc + 1], owner_end) for doc in range(first, last)}
     for task in tasks:
         doc = task.document
         ends[doc] = max(ends.get(doc, 0), keys[doc] + task.end // ratio)
@@ -246,16 +247,27 @@ def index_key_plan(lengths: tuple[int, ...], size: int, rank: int, ratio: int,
     _validate_key_layout(lengths, size, ratio)
     block_size = resolve_indexer_balance_block_size(mode, block_size)
     validate_indexer_hybrid_threshold(mode, zigzag_min_length)
+    return _build_key_plan(lengths, size, rank, ratio, mode, block_size, zigzag_min_length)
+
+
+def _build_key_plan(lengths: tuple[int, ...], size: int, rank: int, ratio: int, mode: str,
+                    block_size: int | None, zigzag_min_length: int | None, assignments: tuple | None = None
+                    ) -> IndexKeyPlan:
+    """Build from validated options or a complete, already placed global task plan."""
     local = sum(lengths) // size
     boundaries = (0, *accumulate(lengths))
     owners = compressed_owner_offsets(boundaries, ratio, local)
     keys = compressed_document_offsets(boundaries, ratio)
     gradient_route = replace(document_prefix_route(boundaries, local, size, rank, ratio), accumulate_fp32=True)
-    if mode == "zigzag":
+    if mode == "zigzag" and assignments is None:
         sends, requested, exchange = _zigzag_key_route(lengths, boundaries, keys, owners, rank, ratio, gradient_route)
     else:
-        assignments, paired = indexer_route_tasks(lengths, size, rank, ratio, mode, block_size, zigzag_min_length)
-        requested = _requested_prefixes(boundaries, keys, gradient_route, assignments[rank], rank, ratio)
+        paired = False
+        if assignments is None:
+            assignments, paired = indexer_route_tasks(lengths, size, rank, ratio, mode, block_size, zigzag_min_length)
+        requested = _requested_prefixes(
+            boundaries, keys, local, gradient_route.global_end, assignments[rank], rank, ratio,
+        )
         sends = _task_send_ranges(assignments, boundaries, keys, owners, rank, ratio)
         exchange = paired or gradient_route.needs_exchange or _has_remote_keys(assignments, keys, owners, ratio)
     dispatch = multi_interval_route(owners, rank, requested, sends, exchange, accumulate_fp32=True)
@@ -267,4 +279,5 @@ def index_key_plan(lengths: tuple[int, ...], size: int, rank: int, ratio: int,
     signature = (lengths, size, rank, ratio, mode, block_size, zigzag_min_length)
     # Worker selection has no backward. Only the original Q owner's KL prefix contributes dK.
     gradient = SequenceDispatchGradient(gradient_route, owner_offset)
-    return IndexKeyPlan(dispatch, prefixes, (owner_start, owner_end, owner_offset), keys[-1], signature, gradient)
+    return IndexKeyPlan(dispatch, prefixes, (owner_start, owner_end, owner_offset), keys[-1], signature, gradient,
+                        balanced=mode != "none")

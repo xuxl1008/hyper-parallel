@@ -124,6 +124,14 @@ class _CPIndexer(CSA2Indexer):
     _result_region = None
     _wait_region = None
 
+    def _uses_worker(self, prepared_batch: CPBatchPlan | None, reduce_sum: Callable | None) -> bool:
+        """Use one immutable decision throughout a microbatch, including replay."""
+        if self.balance_mode == "none":
+            return False
+        if self.is_candidate_source or self.uses_candidates or reduce_sum is not None:
+            raise NotImplementedError("Indexer overlap requires ordinary causal selection and TP=1")
+        return prepared_batch is None or prepared_batch.for_ratio(self.compress_ratio).worker_route is not None
+
     def prepare_key(self, latent: torch.Tensor | None, cos: torch.Tensor, sin: torch.Tensor,
                     index_key: torch.Tensor | None, block_plan: Any, key_position_embeddings: tuple | None,
                     key_plan: IndexKeyPlan | None = None) -> Any:
@@ -139,7 +147,7 @@ class _CPIndexer(CSA2Indexer):
             return launch_packed_bank_gather(key, counts, group, self.cp_context.size)
         if key_plan is not None:
             group = self.cp_context.mesh.get_group()
-            if self.balance_mode == "none":
+            if not key_plan.balanced:
                 return launch_differentiable_sequence_dispatch(key, 1, key_plan.dispatch, group)
             return async_sequence_dispatch(key, 1, key_plan.dispatch, group, gradient=key_plan.gradient)
         launch = self._launch_bank
@@ -184,7 +192,8 @@ class _CPIndexer(CSA2Indexer):
         key_plan = self._resolve_key_plan(document_lengths, source_key_plan, prepared_batch)
         if not self.owns_key and key_plan is not None and owner_index_key is None:
             raise ValueError("Reindex prefix dispatch requires the Full layer's owner KL key")
-        if self.balance_mode == "none" and key_plan is None:
+        use_worker = self._uses_worker(prepared_batch, reduce_sum)
+        if not use_worker and key_plan is None:
             return super().forward(
                 hidden_states, query_residual, latent, compress_position_embeddings,
                 index_key=index_key, candidate_blocks=candidate_blocks, reduce_sum=reduce_sum,
@@ -195,7 +204,7 @@ class _CPIndexer(CSA2Indexer):
             )
         cos, sin = compress_position_embeddings
         wave, weights = self._prepare_selection_wave(
-            hidden_states, query_residual, (cos, sin), document_lengths, prepared_batch, reduce_sum,
+            hidden_states, query_residual, (cos, sin), document_lengths, prepared_batch, use_worker,
         )
         prepared_key = self.prepare_key(latent, cos, sin, index_key, block_plan, key_position_embeddings, key_plan)
         if prepare_attention is not None:
@@ -228,11 +237,9 @@ class _CPIndexer(CSA2Indexer):
 
     def _prepare_selection_wave(self, hidden_states: torch.Tensor, query_residual: torch.Tensor,
                                 embeddings: tuple, lengths: tuple, prepared_batch: CPBatchPlan | None,
-                                reduce_sum: Callable | None) -> tuple:
+                                use_worker: bool) -> tuple:
         """Project owner weights and launch worker inputs when balancing is enabled."""
-        if self.is_candidate_source or self.uses_candidates or (self.balance_mode != "none" and reduce_sum is not None):
-            raise NotImplementedError("Indexer overlap requires ordinary causal selection and TP=1")
-        if self.balance_mode == "none":
+        if not use_worker:
             return None, None
         weights = self.weights_proj(hidden_states.detach())
         weights = weights * (self.head_dim**-0.5 * self.global_num_heads**-0.5)
@@ -243,7 +250,7 @@ class _CPIndexer(CSA2Indexer):
                                owner_index_key: torch.Tensor | None) -> tuple:
         """Resolve selection/KL storage while retaining packed QAT bytes for Reindex."""
         if key_plan is not None and self.owns_key:
-            if self.balance_mode == "none":
+            if not key_plan.balanced:
                 key = self.exchange_key(prepared_key)
                 owner_index_key = key_plan.owner_view(key)
                 key = key.detach()

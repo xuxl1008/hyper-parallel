@@ -23,10 +23,12 @@ from itertools import accumulate
 from hyper_parallel.distributed.context_parallel.compressed_document import (
     DocumentCompressionPlan, document_compression_plan,
 )
-from hyper_parallel.distributed.context_parallel.index_key_dispatch import IndexKeyPlan, index_key_plan
+from hyper_parallel.distributed.context_parallel.index_key_dispatch import IndexKeyPlan, _build_key_plan, index_key_plan
 from hyper_parallel.distributed.context_parallel.indexer_balance import (
-    IndexerRoute, indexer_route, resolve_indexer_balance_block_size, validate_indexer_hybrid_threshold,
+    IndexerRoute, _route_from_tasks, indexer_route, resolve_indexer_balance_block_size,
+    validate_indexer_hybrid_threshold,
 )
+from hyper_parallel.distributed.context_parallel.indexer_planning import IndexerDecision, plan_indexer
 from hyper_parallel.distributed.context_parallel.sequence_dispatch import (
     SequenceDispatchRoute, document_prefix_route, sliding_window_route, prepare_sequence_pack,
 )
@@ -125,6 +127,10 @@ class CPBatchPlanConfig:
         zigzag_min_length: Hybrid-only original-document threshold.
         index_k_comm: Whether selection requires a compact Index K dispatch plan.
         main_kv_comm: Whether main attention uses a document-prefix dispatch plan.
+        min_saved_pairs_per_query: Optional CSA2 threshold for peak pair savings per local Q row.
+        refine_indexer: Try an equal-row exchange between heavy and light greedy/hybrid workers.
+        indexer_node_ids: Optional node labels in CP order for group placement. Use one
+            common label for local-rank placement on a single host.
     """
 
     size: int
@@ -136,6 +142,9 @@ class CPBatchPlanConfig:
     zigzag_min_length: int | None = None
     index_k_comm: str = "all_gather"
     main_kv_comm: str = "all_gather"
+    min_saved_pairs_per_query: int | None = None
+    refine_indexer: bool = False
+    indexer_node_ids: tuple[int, ...] | None = None
 
     def __post_init__(self) -> None:
         """Normalize static options while rejecting tensors and Boolean dimensions."""
@@ -150,10 +159,27 @@ class CPBatchPlanConfig:
         object.__setattr__(self, "windows", windows)
         object.__setattr__(self, "block_size", resolve_indexer_balance_block_size(self.mode, self.block_size))
         validate_indexer_hybrid_threshold(self.mode, self.zigzag_min_length)
+        self._validate_indexer_options()
         if self.main_kv_comm not in ("all_gather", "all_to_all_v"):
             raise ValueError("main_kv_comm must be all_gather or all_to_all_v")
         if self.index_k_comm not in ("all_gather", "all_to_all_v"):
             raise ValueError("index_k_comm must be 'all_gather' or 'all_to_all_v'")
+
+    def _validate_indexer_options(self) -> None:
+        """Snapshot topology labels before this config becomes a host cache key."""
+        if not isinstance(self.refine_indexer, bool):
+            raise ValueError("refine_indexer must be a boolean")
+        if self.refine_indexer and self.mode not in ("greedy", "hybrid"):
+            raise ValueError("refine_indexer requires greedy or hybrid allocation")
+        if self.min_saved_pairs_per_query is not None:
+            _host_integers((self.min_saved_pairs_per_query,), "min_saved_pairs_per_query", 0)
+        if self.indexer_node_ids is not None:
+            nodes = _host_integers(self.indexer_node_ids, "indexer_node_ids", 0)
+            if len(nodes) != self.size:
+                raise ValueError("indexer_node_ids must contain one node label per CP rank")
+            object.__setattr__(self, "indexer_node_ids", nodes)
+        if self.mode == "none" and (self.min_saved_pairs_per_query is not None or self.indexer_node_ids is not None):
+            raise ValueError("Indexer screening and placement require a candidate allocation")
 
 
 @dataclass(frozen=True)
@@ -167,6 +193,7 @@ class CPRatioPlan:
         worker_route: Query redistribution and TopK return plan, or None without balancing.
         compression: Cross-owner raw-block completion plan for unaligned document
             boundaries, or None when local compression is already aligned.
+        decision: Rank-independent CSA2 choice when optional host planning is active.
     """
 
     ratio: int
@@ -174,6 +201,7 @@ class CPRatioPlan:
     index_key: IndexKeyPlan | None
     worker_route: IndexerRoute | None
     compression: DocumentCompressionPlan | None
+    decision: IndexerDecision | None = None
 
 
 @dataclass(frozen=True)
@@ -237,11 +265,32 @@ def _prepare_ratio(boundaries: tuple[int, ...], lengths: tuple[int, ...],
     compression = None
     if ratio > 1 and (local % ratio or any(boundary % ratio for boundary in boundaries)):
         compression = document_compression_plan(boundaries, ratio, local, config.size, config.rank)
-    selection = (lengths, config.size, config.rank, ratio, config.mode, config.block_size,
-                 config.zigzag_min_length)
-    keys = index_key_plan(*selection) if ratio and config.index_k_comm == "all_to_all_v" else None
-    worker = indexer_route(*selection) if ratio and config.mode != "none" else None
-    return CPRatioPlan(ratio, main, keys, worker, compression)
+    if not ratio:
+        return CPRatioPlan(ratio, main, None, None, compression)
+    keys, worker, decision = _selection_routes(lengths, config, ratio)
+    return CPRatioPlan(ratio, main, keys, worker, compression, decision)
+
+
+def _selection_routes(lengths: tuple, config: CPBatchPlanConfig, ratio: int) -> tuple:
+    """Resolve the actual selection and prefix layouts together, including Reindex."""
+    mode, block, threshold = config.mode, config.block_size, config.zigzag_min_length
+    prefix = config.index_k_comm == "all_to_all_v"
+    decision, tasks = None, None
+    if config.min_saved_pairs_per_query is not None or config.refine_indexer or config.indexer_node_ids:
+        decision, tasks = plan_indexer(
+            lengths, config.size, ratio, mode, block, threshold, config.min_saved_pairs_per_query,
+            config.refine_indexer, config.indexer_node_ids or (), prefix,
+        )
+        if not decision.enabled:
+            mode, block, threshold = "none", None, None
+    selection = (lengths, config.size, config.rank, ratio, mode, block, threshold)
+    if tasks is None:
+        keys = index_key_plan(*selection) if prefix else None
+        worker = indexer_route(*selection) if mode != "none" else None
+    else:
+        keys = _build_key_plan(*selection, assignments=tasks) if prefix else None
+        worker = _route_from_tasks(tasks, lengths, config.rank, ratio)
+    return keys, worker, decision
 
 
 def prepare_cp_batch(lengths: tuple[int, ...], config: CPBatchPlanConfig) -> CPBatchPlan:

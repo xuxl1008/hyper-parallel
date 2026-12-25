@@ -406,12 +406,40 @@ class CSA2Indexer(nn.Module):
         self.loss_coeff = module.loss_coeff
         self.query_chunk_size = int(getattr(module, "query_chunk_size", 256))
         self._qk_policy: IndexerQATPolicy | None = getattr(module, "_qk_policy", None)
+        self._worker_partial_rotary_mul: Callable | None = None
         # Children are adopted by identity; preserve their individual training modes.
         self.training = module.training
 
     def set_qk_policy(self, policy: IndexerQATPolicy) -> None:
         """Bind the query QDQ and Full-key packing policy."""
         self._qk_policy = policy
+
+    def set_worker_partial_rotary_mul(self, kernel: Callable | None) -> None:
+        """Bind an optional in-place operator for the no-grad worker projection only.
+
+        Args:
+            kernel: InplacePartialRotaryMul implementation for this device, or None
+                to restore the normal rotary embedding. Configure before training.
+        """
+        if kernel is not None and not callable(kernel):
+            raise TypeError("Worker partial rotary multiplication requires a callable or None")
+        self._worker_partial_rotary_mul = kernel
+
+    def _apply_worker_rope(self, query: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        """Rotate a detached worker query, preserving owner gradients and QAT semantics."""
+        kernel = self._worker_partial_rotary_mul
+        batch, length, heads, width = query.shape
+        eligible = (kernel is not None and self._qk_policy is None and not torch.is_grad_enabled()
+                    and not query.requires_grad and not cos.requires_grad and not sin.requires_grad
+                    and batch == 1 and width == 128 and query.dtype == torch.bfloat16
+                    and cos.dtype == sin.dtype == torch.float32 and cos.shape == sin.shape == (1, length, 32))
+        if not eligible:
+            return self.apply_rope(query, cos, sin, unsqueeze_dim=2)
+        # Keep the projection output intact for hooks, views and custom linear modules.
+        buffer = query.clone(memory_format=torch.contiguous_format)
+        tables = tuple(x.repeat_interleave(2, -1).reshape(length, 1, 1, 64) for x in (cos, sin))
+        kernel(buffer.view(length, heads, 1, width), *tables, rotary_mode="interleave", partial_slice=[64, 128])
+        return buffer
 
     def _project_index_query(
             self, query_residual: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
@@ -425,7 +453,7 @@ class CSA2Indexer(nn.Module):
             )
         query = query.view(*query_residual.shape[:2], -1, self.head_dim)
         if sequence_major:
-            query = self.apply_rope(query, cos, sin, unsqueeze_dim=2)
+            query = self._apply_worker_rope(query, cos, sin)
         else:
             query = self.apply_rope(query.transpose(1, 2), cos, sin).transpose(1, 2)
         # Selection and KL must observe the same quantized queries.

@@ -94,7 +94,7 @@ class _MainAttentionWork:
     query_residual: torch.Tensor
     cos: torch.Tensor
     sin: torch.Tensor
-    launch_main_bank: Callable[[], Any] | None
+    launch_main_bank: Callable[[], Any] | None = None
     compressed_handle: Any = None
     query: torch.Tensor | None = None
 
@@ -178,7 +178,8 @@ class _CPIndexer(CSA2Indexer):
         return plan
 
     def forward(
-            self, hidden_states: torch.Tensor, query_residual: torch.Tensor, latent: torch.Tensor | None,
+            self, hidden_states: torch.Tensor, query_residual: torch.Tensor,
+            latent: torch.Tensor | Callable[[], torch.Tensor] | None,
             compress_position_embeddings: tuple[torch.Tensor, torch.Tensor], *,
             index_key: torch.Tensor | None = None, candidate_blocks: torch.Tensor | None = None,
             reduce_sum: Callable | None = None, query_offset: int = 0,
@@ -206,6 +207,10 @@ class _CPIndexer(CSA2Indexer):
         wave, weights = self._prepare_selection_wave(
             hidden_states, query_residual, (cos, sin), document_lengths, prepared_batch, use_worker,
         )
+        # Compression uses the original hidden states and can run during the
+        # worker exchange. Recompute it even when selection receipts are cached.
+        if callable(latent):
+            latent = latent()
         prepared_key = self.prepare_key(latent, cos, sin, index_key, block_plan, key_position_embeddings, key_plan)
         if prepare_attention is not None:
             prepare_attention()
@@ -409,6 +414,7 @@ class CPCompressedSparseAttention2(_TPCompressedSparseAttention2):
                 and self.indexer._qk_policy is not None):  # pylint: disable=protected-access
             raise NotImplementedError("Index K prefix dispatch does not support quantized Index K caches")
         self.indexer_load_balance = indexer_load_balance
+        self.early_indexer_dispatch = False
         self.main_kv_comm = main_kv_comm
         self.index_k_comm = index_k_comm
         self.indexer_balance_block_size = indexer_balance_block_size
@@ -545,10 +551,38 @@ class CPCompressedSparseAttention2(_TPCompressedSparseAttention2):
             work.launch_main_bank = None
         work.query = self._expand_query(work.query_residual, work.cos, work.sin)
 
+    def enable_early_indexer_dispatch(self, enabled: bool = True) -> None:
+        """Overlap worker input transfer with local Full-layer KV compression.
+
+        Args:
+            enabled: Configure the schedule before training on every CP rank.
+                Disabled by default. A cross-rank compression boundary keeps
+                the original order regardless of this option.
+        """
+        if not isinstance(enabled, bool):
+            raise TypeError("enabled must be a bool")
+        self.early_indexer_dispatch = enabled
+
+    def _can_defer_compression(self, plan: Any, batch: CPBatchPlan | None = None) -> bool:
+        """Allow only a balanced Full layer with no boundary exchange to move compression."""
+        return (self.early_indexer_dispatch and self.is_index_source and self.is_kv_source
+                and self.indexer_load_balance != "none" and plan is None
+                and (batch is None or batch.for_ratio(self.compress_ratio).worker_route is not None))
+
+    def _prepare_main_bank(self, work: _MainAttentionWork, hidden_states: torch.Tensor,
+                           embeddings: dict, plan: Any, key_positions: tuple | None,
+                           main_route: Any) -> torch.Tensor | None:
+        """Run the managed compressor and retain a per-call launch for Main KV."""
+        latent, compressed = self.compress_key_value(hidden_states, embeddings, plan, key_positions)
+        if compressed is not None:
+            compressed = self._apply_main_kv_qat(compressed)
+            work.launch_main_bank = partial(self._launch_compressed_bank, compressed, main_route, plan)
+        return latent
+
     def prepare_attention_inputs(self, hidden_states: torch.Tensor, embeddings: dict,
                                  shared_state: SharedCompressedAttentionState,
                                  document: CSA2DocumentInputs) -> _PendingAttention:
-        """Retain the original Full/Reindex launch order and owner/worker projection windows."""
+        """Overlap worker dispatch with local compression without reordering CP collectives."""
         plan, key_positions = self.prepare_compression(document, embeddings, hidden_states.device)
         boundaries, raw_route, main_route, graph_packing = self._attention_routes(document, hidden_states.shape[1])
         lengths = tuple(end - start for start, end in zip(boundaries, boundaries[1:]))
@@ -560,23 +594,22 @@ class CPCompressedSparseAttention2(_TPCompressedSparseAttention2):
             query = None
         else:
             qr, query = self._project_query(hidden_states, cos, sin)
-        latent, compressed = self.compress_key_value(hidden_states, embeddings, plan, key_positions)
-        if compressed is not None:
-            compressed = self._apply_main_kv_qat(compressed)
-        launch_main = (None if compressed is None
-                       else partial(self._launch_compressed_bank, compressed, main_route, plan))
-        work = _MainAttentionWork(qr, cos, sin, launch_main) if self.is_index_source else None
-        compressed_handle = launch_main() if work is None and launch_main is not None else None
+        work = _MainAttentionWork(qr, cos, sin, query=query)
+        if self._can_defer_compression(plan, document.batch_plan):
+            latent = partial(self._prepare_main_bank, work, hidden_states, embeddings, plan, key_positions, main_route)
+        else:
+            latent = self._prepare_main_bank(work, hidden_states, embeddings, plan, key_positions, main_route)
+        if not self.is_index_source and work.launch_main_bank is not None:
+            work.compressed_handle = work.launch_main_bank()
+            work.launch_main_bank = None
         indexed = self._run_indexer(
             hidden_states, qr, latent, embeddings, shared_state, document, lengths,
             block_plan=plan, key_position_embeddings=key_positions,
-            prepare_attention=partial(self.prepare_attention, work) if work is not None else None,
+            prepare_attention=partial(self.prepare_attention, work) if self.is_index_source else None,
         )
-        if work is not None:
-            query, compressed_handle = work.query, work.compressed_handle
         trim = (document.packed.raw_halo_trim(raw_route.global_start)
                 if graph_packing and self.cp_context.rank and _native_sparse_attention(hidden_states.device) else None)
-        return _PendingAttention(query, raw_handle, compressed_handle, indexed, raw_route.global_start,
+        return _PendingAttention(work.query, raw_handle, work.compressed_handle, indexed, raw_route.global_start,
                                   0 if main_route is None else main_route.global_start, trim)
 
     def _attention_routes(self, document: CSA2DocumentInputs, length: int) -> tuple:

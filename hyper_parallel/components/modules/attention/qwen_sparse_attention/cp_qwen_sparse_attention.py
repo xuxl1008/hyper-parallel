@@ -20,8 +20,12 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
-
-from hyper_parallel.distributed.context_parallel.sequence_dispatch import QueryPrefixPartition
+from hyper_parallel.distributed.context_parallel.pooled_prefix import (
+    PooledPrefix, launch_pooled_prefix, validate_prefix_group,
+)
+from hyper_parallel.distributed.context_parallel.sequence_dispatch import (
+    QueryPrefixPartition, launch_differentiable_sequence_dispatch,
+)
 from hyper_parallel.distributed.context_parallel.compressed_document import (
     document_compression_plan, exchange_compression_boundary, launch_raw_and_compressed,
     select_compressed_prefixes,
@@ -67,6 +71,7 @@ class CPQwenSparseAttentionModule(_TPQwenSparseAttentionModule):
             raise TypeError("overlap must be a bool")
         super().__init__(config=config, module=module, layer_idx=layer_idx, indexer_loss_coeff=indexer_loss_coeff)
         self.overlap = overlap
+        self.sparse_cp_exchange = getattr(self.config, "sparse_cp_exchange", "allgather")
 
     def bind_parallel(self, binding: Any) -> None:
         """Borrow the framework's CP communication domain."""
@@ -113,13 +118,16 @@ class CPQwenSparseAttentionModule(_TPQwenSparseAttentionModule):
             iq = self.indexer.prepare_query(raw_iq, positions)
             k, v, pooled = self._finish_pooled_keys(pending, documents, plan, local.shape[1])
         else:
-            q, k, v, gate, iq, ik, positions = self.project_attention_inputs(plan.local_input(hidden_states),
-                                                                            position_embeddings)
+            q, k, v, gate, iq, ik, positions = self.project_attention_inputs(local, position_embeddings)
             if self.indexer.pool_size == 1:
                 if not (self.training and self.indexer_loss_coeff > 0):
                     ik = ik.detach()
-                k, v, ik = self._gather_keys((k, v, ik), plan)
-                global_positions = tuple(self._gather_key(p, plan)[0] for p in positions)
+                if all(p.dtype == k.dtype for p in positions):
+                    k, v, ik, cos, sin = self._gather_keys((k, v, ik, *positions), plan)
+                    global_positions = (cos[0], sin[0])
+                else:
+                    k, v, ik = self._gather_keys((k, v, ik), plan)
+                    global_positions = tuple(self._gather_key(p, plan)[0] for p in positions)
                 pooled = self.indexer.pool(ik[0], global_positions, layout)[None]
             else:
                 k, v, pooled = self._gather_pooled_keys(k, v, ik, positions, plan, ends)
@@ -132,15 +140,20 @@ class CPQwenSparseAttentionModule(_TPQwenSparseAttentionModule):
 
     def _prepare_partition(self, hidden_states, ends):
         """Resolve local Q ownership and its document-prefix KV bank."""
+        if self.sparse_cp_exchange == "prefix_a2av":
+            validate_prefix_group(self.cp_context)
         batch, length = hidden_states.shape[:2]
         documents = document_ranges(batch, length*self.cp_context.size, ends)
         plan = QueryPrefixPartition.build(documents, length, self.cp_context.size,
-                                         self.cp_context.rank, hidden_states.device)
+                                         self.cp_context.rank, hidden_states.device, exchange=self.sparse_cp_exchange)
         layout = causal_prefix_plan(plan.q_lengths, plan.k_lengths)
         return plan, layout
 
     def _gather_key(self, tensor: torch.Tensor, plan: QueryPrefixPartition) -> torch.Tensor:
         """Gather source-owned tokens, then select only prefixes needed by local Q."""
+        if plan.prefix_route is not None:
+            group = self.cp_context.mesh.get_group()
+            return launch_differentiable_sequence_dispatch(tensor, 1, plan.prefix_route, group).wait()
         gathered, _ = self.cp_context.gather_sequence(tensor, dim=1)
         return plan.key(gathered)
 
@@ -176,10 +189,16 @@ class CPQwenSparseAttentionModule(_TPQwenSparseAttentionModule):
         # AdamW would otherwise decay parameters absent from the local loss graph.
         if not (self.training and self.indexer_loss_coeff > 0):
             banks = [bank.detach() for bank in banks]
-        pending = launch_raw_and_compressed((key, value), tuple(banks), tuple(counts), self.cp_context)
+        if self.sparse_cp_exchange == "prefix_a2av":
+            pending = launch_pooled_prefix((key, value), banks[0], boundaries, self.indexer.pool_size, self.cp_context)
+        else:
+            pending = launch_raw_and_compressed((key, value), tuple(banks), tuple(counts), self.cp_context)
         return pending, documents
 
     def _finish_pooled_keys(self, pending, documents, partition, length):
+        if isinstance(pending, PooledPrefix):
+            (key, value), pooled = pending.wait()
+            return key, value, pooled
         (key, value), banks = pending.wait()
         pooled = select_compressed_prefixes(banks, documents, length, self.cp_context.rank, self.indexer.pool_size)
         return partition.key(key), partition.key(value), pooled

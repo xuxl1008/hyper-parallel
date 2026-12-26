@@ -17,6 +17,7 @@
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -68,6 +69,56 @@ class TestAttentionMasks(unittest.TestCase):
         """Restore process selections after each mask regression."""
         self.addCleanup(operators.ops.set_backends, operators.ops.get_backends())
         operators.ops.set_backends({"attention": "native", "rope": "native"})
+
+    def test_packed_window_mask_reuse(self) -> None:
+        """Compressed masks are training-safe even when first created in inference mode."""
+        _fusion_attention._cached_compressed_causal_mask.cache_clear()
+        self.addCleanup(_fusion_attention._cached_compressed_causal_mask.cache_clear)
+        query = torch.zeros(1, 4, 5, 8)
+        key = torch.zeros(1, 2, 7, 8)
+        options = dict(actual_seq_qlen=(2, 5), actual_seq_kvlen=(4, 7), sliding_window=3)
+        with torch.inference_mode():
+            template = _fusion_attention._get_compressed_causal_mask(query.device)
+        self.assertFalse(template.is_inference())
+        context = _fusion_attention._prepare_fusion_attention_context(
+            SimpleNamespace(), query, key, key, None, options)
+        self.assertIs(template, context.attention_mask)
+        self.assertEqual((context.input_layout, context.sparse_mode, context.pre_tokens), ("TND", 4, 2))
+        self.assertEqual((template.shape, template.dtype), ((2048, 2048), torch.bool))
+        self.assertTrue(template[0, 1])
+        self.assertFalse(template[1, 0])
+
+    def test_npu_template_key_includes_resolved_device_and_stream(self) -> None:
+        """Separate device indices and producer streams even for an implicit device index."""
+        cache = _fusion_attention._cached_compressed_causal_mask
+        cache.cache_clear()
+        self.addCleanup(cache.cache_clear)
+        request = SimpleNamespace(type="npu", index=None)
+        stream = SimpleNamespace(device="npu:0", stream_id=7)
+        accelerator = SimpleNamespace(current_stream=lambda _: stream)
+        runtime = SimpleNamespace(is_current_stream_capturing=lambda: False)
+        with patch.object(torch, "accelerator", accelerator, create=True), \
+                patch.object(torch, "get_device_module", return_value=runtime), \
+                patch.object(_fusion_attention, "_make_compressed_causal_mask", side_effect=lambda _: object()):
+            first = _fusion_attention._get_compressed_causal_mask(request)
+            self.assertIs(first, _fusion_attention._get_compressed_causal_mask(request))
+            stream.stream_id = 8
+            self.assertIsNot(first, _fusion_attention._get_compressed_causal_mask(request))
+            stream.stream_id, stream.device = 7, "npu:1"
+            self.assertIsNot(first, _fusion_attention._get_compressed_causal_mask(request))
+            stream.device = "npu:0"
+            runtime.is_current_stream_capturing = lambda: True
+            self.assertIsNot(first, _fusion_attention._get_compressed_causal_mask(request))
+
+    def test_unequal_padding_preserves_right_alignment_in_backward(self) -> None:
+        """The rectangular mask alone must determine the last visible global key."""
+        query, key = torch.zeros(1, 1, 2, 4), torch.zeros(1, 1, 5, 4)
+        mask = torch.tensor([[False, True, True, True, True]])
+        context = _fusion_attention._prepare_fusion_attention_context(None, query, key, key, mask, {})
+        self.assertEqual(context.next_tokens, 2147483647)
+        torch.testing.assert_close(~context.attention_mask[0, 0], torch.tensor([
+            [False, True, True, True, False], [False, True, True, True, True],
+        ]))
 
     def test_context_parallel_pairwise_mask_encodes_global_offset(self) -> None:
         """A rectangular pairwise mask overrides implicit causal alignment and trims padding."""

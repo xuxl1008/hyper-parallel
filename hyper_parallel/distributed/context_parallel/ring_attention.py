@@ -40,6 +40,7 @@ from hyper_parallel.distributed.context_parallel.ring_layout import (
     PrunedRingPlan, pruned_ring_plan, redistribute_ring_qkv, redistribute_ring_rows,
     ring_task_plan,
 )
+from hyper_parallel.distributed.context_parallel.sequence_dispatch import RowIndexCache, RowIndexPlan
 from hyper_parallel.distributed.context_parallel.ring_transport import (
     _PackedRingExchange, _communication_stream, _pack_ring_kv, _return_ring_gradient,
 )
@@ -303,24 +304,38 @@ def _update_rows(target, source, indices, span, *, add=False):
         target.index_put_((indices,), source)
 
 
+_PACKED_ROWS = RowIndexCache(64 * 1024 * 1024)
+
+
+def _statistic_rows(lengths, heads, encode):
+    """Transpose T,N separately for each segment without Python lists of T*N integers."""
+    rows = torch.arange(sum(lengths) * heads, dtype=torch.long, device="cpu")
+    pieces = rows.split([length * heads for length in lengths])
+    return torch.cat([part.view(length if encode else heads, -1).t().reshape(-1)
+                      for part, length in zip(pieces, lengths)])
+
+
 @lru_cache(maxsize=32)
-@torch.inference_mode(False)
-def _packed_indices(blocks, heads, device):
-    """Create packed row indices and segment offsets for an attention batch."""
-    queries = tuple(row for part in blocks for row in range(part.query_start, part.query_end))
-    keys = tuple(row for part in blocks for row in range(part.key_start, part.key_end))
-    qlengths = tuple(part.query_end - part.query_start for part in blocks)
-    klengths = tuple(part.key_end - part.key_start for part in blocks)
-    decode, encode, offset = [], [], 0
-    # Native varlen statistics use N,T order separately inside each segment.
-    for length in qlengths:
-        decode.extend(offset + head * length + row for row in range(length) for head in range(heads))
-        encode.extend(offset + row * heads + head for head in range(heads) for row in range(length))
-        offset += length * heads
-    tensors = tuple(torch.tensor(rows, device=device, dtype=torch.long) for rows in (queries, keys, decode, encode))
-    qspan = _row_span(tuple((part.query_start, part.query_end) for part in blocks))
-    kspan = _row_span(tuple((part.key_start, part.key_end) for part in blocks))
-    return (*tensors, tuple(accumulate(qlengths)), tuple(accumulate(klengths)), qspan, kspan)
+def _packed_row_plan(blocks):
+    """Reuse host intervals across directions without retaining any device storage."""
+    qb = tuple((part.query_start, part.query_end) for part in blocks)
+    kb = tuple((part.key_start, part.key_end) for part in blocks)
+    qspan, kspan = _row_span(qb), _row_span(kb)
+    qlengths = tuple(end - start for start, end in qb)
+    klengths = tuple(end - start for start, end in kb)
+    queries = None if qspan else RowIndexPlan(tuple((s, e - s) for s, e in qb))
+    keys = None if kspan else RowIndexPlan(tuple((s, e - s) for s, e in kb))
+    return queries, keys, qlengths, tuple(accumulate(qlengths)), tuple(accumulate(klengths)), qspan, kspan
+
+
+def _packed_indices(blocks, heads, device, *, encode=False):
+    """Create only the permutation needed by this pass. Contiguous Q/K use views."""
+    qplan, kplan, qlengths, qends, kends, qspan, kspan = _packed_row_plan(blocks)
+    queries = None if qplan is None else _PACKED_ROWS.get(qplan, device)
+    keys = None if kplan is None else _PACKED_ROWS.get(kplan, device)
+    permutation = _PACKED_ROWS.get_or_create(
+        (qlengths, heads, encode), device, lambda: _statistic_rows(qlengths, heads, encode))
+    return queries, keys, permutation, qends, kends, qspan, kspan
 
 
 def _packed_options(query, key, blocks, ends):
@@ -331,7 +346,7 @@ def _packed_options(query, key, blocks, ends):
 
 def _forward_packed(query, key, value, state, blocks, scale):
     """Run one packed attention batch and update its online-softmax state."""
-    rows, keys, decode, _, qends, kends, qspan, kspan = _packed_indices(blocks, query.shape[1], query.device)
+    rows, keys, decode, qends, kends, qspan, kspan = _packed_indices(blocks, query.shape[1], query.device)
     q_block = _take_rows(query, rows, qspan)
     k_block, v_block = (_take_rows(tensor, keys, kspan) for tensor in (key, value))
     output, maximum, denominator = torch.ops.npu.npu_fusion_attention(
@@ -348,7 +363,7 @@ def _forward_packed(query, key, value, state, blocks, scale):
 def _backward_packed(saved, grad_output, key, value, gradients, blocks, scale):
     """Compute packed block gradients and scatter them into owner buffers."""
     query, _, _, output, maximum, denominator = saved
-    rows, keys, _, encode, qends, kends, qspan, kspan = _packed_indices(blocks, query.shape[1], query.device)
+    rows, keys, encode, qends, kends, qspan, kspan = _packed_indices(blocks, query.shape[1], query.device, encode=True)
     q_block, out, dout = (_take_rows(tensor, rows, qspan) for tensor in (query, output, grad_output))
     max_block, sum_block = (_take_rows(stat, rows, qspan).reshape(-1, 8).index_select(0, encode)
                             .view(-1, query.shape[1], 8) for stat in (maximum, denominator))

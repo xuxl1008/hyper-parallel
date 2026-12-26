@@ -17,6 +17,7 @@
 import unittest
 from importlib.resources import files
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -117,6 +118,37 @@ class TestQwen3ModelingSurface(unittest.TestCase):
         attention = model.model.layers[0].self_attn
         self.assertIsInstance(attention, CPGroupedQueryAttentionModule)
         self.assertEqual(attention.ulysses_cp_size, 2)
+
+    def test_mixed_neighbor_attention(self) -> None:
+        """Keep full layers on Ulysses, pass compact padding to SWA and skip both HF square masks."""
+        config = _tiny_config(num_hidden_layers=2, layer_types=["full_attention", "sliding_attention"],
+                              use_sliding_window=True, sliding_window=3, attn_implementation="eager")
+        config.ulysses_cp_size = 2
+        config.swa_cp_strategy = "window_a2av"
+        model = Qwen3Model(config, context={"cp_size": 2})
+        full, sliding = model.layers
+        self.assertEqual((full.self_attn.ulysses_cp_size, full.self_attn.kv_cp_size), (2, 1))
+        self.assertIsNone(full.self_attn.sliding_window)
+        self.assertEqual((sliding.self_attn.ulysses_cp_size, sliding.self_attn.kv_cp_size), (1, 2))
+        self.assertEqual(sliding.self_attn.kv_cp_strategy, "window_a2av")
+        self.assertEqual(config.ulysses_cp_size, 2)
+        full.self_attn.cp_context = SimpleNamespace(size=2, rank=1)
+        mask = torch.tensor([[False, True, True, True, True, True, False, False]])
+
+        def identity(x, **_):
+            return x
+
+        with (patch("hyper_parallel.models.qwen3.modeling_qwen3.create_causal_mask") as dense,
+              patch("hyper_parallel.models.qwen3.modeling_qwen3.create_sliding_window_causal_mask") as band,
+              patch.object(full, "forward", side_effect=identity) as first,
+              patch.object(sliding, "forward", side_effect=identity) as second):
+            model(input_ids=torch.tensor([[1, 2, 3, 4]]), attention_mask=mask)
+        dense.assert_not_called()
+        band.assert_not_called()
+        self.assertIs(first.call_args.kwargs["attention_mask"], mask)
+        self.assertIsNone(second.call_args.kwargs["attention_mask"])
+        self.assertEqual(second.call_args.kwargs["window_valid_ranges"], ((1, 6),))
+        torch.testing.assert_close(second.call_args.kwargs["position_ids"], torch.arange(4, 8)[None])
 
     def test_materialized_rope_matches_transformers(self) -> None:
         """Rebuilt frequencies and position tables match Transformers for each supported RoPE variant."""

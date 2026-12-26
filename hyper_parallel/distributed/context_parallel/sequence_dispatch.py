@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
 from collections import OrderedDict
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from functools import lru_cache
 from threading import RLock
@@ -466,8 +466,8 @@ def sliding_window_route(boundaries: tuple[int, ...], local_length: int, size: i
 def document_prefix_route(boundaries: tuple[int, ...], local_length: int, size: int,
                           rank: int, ratio: int) -> SequenceDispatchRoute:
     """Route main KV prefixes with complete-block ownership."""
-    if ratio not in (1, 2) or local_length <= 0 or size <= 0 or not 0 <= rank < size:
-        raise ValueError("Main KV dispatch requires a supported ratio and equal positive raw CP shards")
+    if type(ratio) is not int or ratio < 1 or local_length <= 0 or size <= 0 or not 0 <= rank < size:
+        raise ValueError("Document prefix dispatch requires a positive ratio and equal positive raw CP shards")
     if (len(boundaries) < 2 or boundaries[0] != 0 or boundaries[-1] != local_length * size
             or any(end <= start for start, end in zip(boundaries, boundaries[1:]))):
         raise ValueError("Main KV document boundaries must span the complete contiguous CP sequence")
@@ -494,6 +494,9 @@ class QueryPrefixPartition:
     query_rows: torch.Tensor
     key_rows: torch.Tensor
     document_starts: torch.Tensor
+    query_span: tuple[int, int] | None = None
+    key_span: tuple[int, int] | None = None
+    prefix_route: SequenceDispatchRoute | None = None
 
     @property
     def sequence_lengths(self) -> tuple[tuple[int, ...], tuple[int, ...]] | None:
@@ -502,27 +505,42 @@ class QueryPrefixPartition:
 
     @classmethod
     def build(cls, documents: list[tuple[int, int, int]], local_length: int, size: int,
-              rank: int, device: torch.device) -> QueryPrefixPartition:
+              rank: int, device: torch.device, *, exchange: str = "allgather") -> QueryPrefixPartition:
         """Map validated (batch, start, end) document ranges to one contiguous CP shard."""
         if local_length < 1 or size < 1 or not 0 <= rank < size:
             raise ValueError("query prefix partition requires a positive shard length and a valid rank")
         global_length = local_length * size
+        route = None
+        if exchange == "prefix_a2av":
+            if not documents or any(b != 0 for b, _, _ in documents):
+                raise ValueError("Sparse prefix_a2av requires a single physical batch row")
+            boundaries = (0, *(end for _, _, end in documents))
+            if any(start != boundary for (_, start, _), boundary in zip(documents, boundaries)):
+                raise ValueError("Sparse prefix_a2av requires contiguous documents")
+            route = document_prefix_route(boundaries, local_length, size, rank, 1)
+        elif exchange != "allgather":
+            raise ValueError("sparse_cp_exchange must be allgather or prefix_a2av")
         begin, stop = rank*local_length, (rank+1)*local_length
         q_rows, k_rows, starts, q_lengths, k_lengths = [], [], [], [], []
         for b, start, end in documents:
             left, right = max(start, begin), min(end, stop)
             if left >= right:
                 continue
-            q_rows.extend(range(b*local_length+left-begin, b*local_length+right-begin))
-            k_rows.extend(range(b*global_length+start, b*global_length+right))
-            starts.extend([start]*(right-left))
-            q_lengths.append(right-left)
-            k_lengths.append(right-start)
-        tensors = [torch.tensor(values, dtype=torch.long, device=device) for values in (q_rows, k_rows, starts)]
-        return cls(tuple(q_lengths), tuple(k_lengths), *tensors)
+            q_rows.append((b * local_length + left - begin, right - left))
+            k_rows.append((b * global_length + start, right - start))
+            starts.append(start)
+            q_lengths.append(right - left)
+            k_lengths.append(right - start)
+        queries, keys = merge_row_ranges(q_rows), merge_row_ranges(k_rows)
+        start_rows = np.repeat(np.asarray(starts, dtype=np.int64), np.asarray(q_lengths, dtype=np.int64))
+        return cls(tuple(q_lengths), tuple(k_lengths), expand_row_indices(queries).to(device),
+                   expand_row_indices(keys).to(device), torch.from_numpy(start_rows).to(device),
+                   queries[0] if len(queries) == 1 else None, keys[0] if len(keys) == 1 else None, route)
 
     def local_input(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Exclude padding values before projection; zero ranks still participate in AG."""
+        if self.query_span == (0, hidden_states.shape[0] * hidden_states.shape[1]):
+            return hidden_states
         if not self.q_lengths:
             # Empty NPU index_copy is not a reliable zero-initialization operation.
             # Keep an empty input edge without reading padding or launching that copy.
@@ -533,16 +551,24 @@ class QueryPrefixPartition:
 
     def query(self, tensor: torch.Tensor) -> torch.Tensor:
         """Compact only this rank's valid query tokens."""
-        return tensor.flatten(0, 1).index_select(0, self.query_rows).unsqueeze(0)
+        flat = tensor.flatten(0, 1)
+        if self.query_span is not None:
+            return flat.narrow(0, *self.query_span).unsqueeze(0)
+        return flat.index_select(0, self.query_rows).unsqueeze(0)
 
     def restore(self, compact: torch.Tensor, reference: torch.Tensor) -> torch.Tensor:
         """Restore physical local rows, including zeros for padding."""
+        if self.query_span == (0, reference.shape[0] * reference.shape[1]):
+            return compact.reshape_as(reference)
         return torch.zeros_like(reference).flatten(0, 1).index_copy(
             0, self.query_rows, compact.squeeze(0)).reshape_as(reference)
 
     def key(self, gathered: torch.Tensor) -> torch.Tensor:
         """Select this rank's document prefixes from an already gathered [B,S,...] bank."""
-        return gathered.flatten(0, 1).index_select(0, self.key_rows).unsqueeze(0)
+        flat = gathered.flatten(0, 1)
+        if self.key_span is not None:
+            return flat.narrow(0, *self.key_span).unsqueeze(0)
+        return flat.index_select(0, self.key_rows).unsqueeze(0)
 
 
 def merge_row_ranges(ranges: Iterable[tuple[int, int]]) -> tuple[tuple[int, int], ...]:
@@ -605,7 +631,6 @@ class RowIndexCache:
         self.entries = OrderedDict()
         self.lock = RLock()
 
-    @torch.inference_mode(False)
     def get(self, plan: RowIndexPlan, device: torch.device) -> torch.Tensor:
         """Return a ready address vector; oversized vectors remain uncached.
 
@@ -613,6 +638,10 @@ class RowIndexCache:
             plan: Immutable source intervals in payload order.
             device: Device on which immutable metadata will be consumed.
         """
+        return self.get_or_create(plan, device, lambda: expand_row_indices(plan.ranges))
+
+    def get_or_create(self, plan: Any, device: torch.device, build: Callable[[], torch.Tensor]) -> torch.Tensor:
+        """Build one address vector on a miss. Only the plan, device, stream and result are retained."""
         stream = None if device.type == "cpu" else torch.get_device_module(device).current_stream(device)
         key = (plan, device, stream)
         with self.lock:
@@ -620,7 +649,9 @@ class RowIndexCache:
             if cached is not None:
                 self.entries.move_to_end(key)
                 return cached
-            value = expand_row_indices(plan.ranges).to(device=device)
+            # A hit already holds a regular tensor, even when the caller is in inference mode.
+            with torch.inference_mode(False):
+                value = build().to(device=device)
             size = value.untyped_storage().nbytes()
             if size <= self.maximum_bytes:
                 while self.entries and (self.retained_bytes + size > self.maximum_bytes or len(self.entries) >= 32):
@@ -657,7 +688,7 @@ _PACK_ROWS = RowIndexCache(64 * 1024 * 1024)
 
 
 def pack_sequence_rows(local: torch.Tensor, route: SequenceDispatchRoute) -> torch.Tensor:
-    """Gather a fresh contiguous send buffer without per-interval tensor operations.
+    """Use a contiguous view for a single span and gather other spans into a send buffer.
 
     Only immutable addresses are cached. The dispatch caller retains the returned
     buffer until the collective finishes. Differentiable callers retain the gather edge.
@@ -671,4 +702,7 @@ def pack_sequence_rows(local: torch.Tensor, route: SequenceDispatchRoute) -> tor
         raise ValueError("Sequence pack source length differs from its prepared route")
     if not plan.ranges:
         return local[:0]
+    if len(plan.ranges) == 1:
+        start, count = plan.ranges[0]
+        return local.narrow(0, start, count).contiguous()
     return local.index_select(0, _PACK_ROWS.get(plan, local.device))

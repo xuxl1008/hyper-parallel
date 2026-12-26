@@ -488,7 +488,7 @@ class TPBatchBroadcaster:
 
             dist.broadcast(tensor, group=tp_group, group_src=source_rank)
 
-        for field in ("token_valid_mask", "position_ids", "shift_labels", "loss_mask"):
+        for field in ("token_valid_mask", "position_ids", "shift_labels", "loss_mask", "window_valid_ranges"):
             if field in parallel_batch:
                 dist.broadcast(parallel_batch[field], group=tp_group, group_src=source_rank)
 
@@ -507,7 +507,8 @@ class TPBatchBroadcaster:
         # Dynamic Online batches do not have a fixed local sequence length.
         # Broadcast compact shape metadata before receivers allocate tensors.
         optional_fields = {"token_valid_mask": torch.bool, "position_ids": torch.int64,
-                           "shift_labels": torch.int64, "loss_mask": torch.float32}
+                           "shift_labels": torch.int64, "loss_mask": torch.float32,
+                           "window_valid_ranges": torch.int64}
         if tp_rank == source_rank:
             batch_size, seq_len = parallel_batch["input_ids"].shape
             num_boundaries = 0 if local_cu_seq_lens is None else local_cu_seq_lens.numel()
@@ -536,7 +537,8 @@ class TPBatchBroadcaster:
                 parallel_batch["logical_batch_size"] = logical_batch_size
             for i, (field, dtype) in enumerate(optional_fields.items()):
                 if optional_mask & (1 << i):
-                    parallel_batch[field] = torch.empty(shape, dtype=dtype, device=self.device)
+                    field_shape = (batch_size, 2) if field == "window_valid_ranges" else shape
+                    parallel_batch[field] = torch.empty(field_shape, dtype=dtype, device=self.device)
             if num_boundaries > 0:
                 local_cu_seq_lens = torch.empty((num_boundaries,), dtype=torch.int32, device=self.device)
 

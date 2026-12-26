@@ -226,13 +226,16 @@ def pruned_ring_plan(lengths: tuple[int, ...], size: int, rank: int, causal: boo
     if len(query_assignments) != size:
         raise ValueError("Ring task assignments must have one entry per CP rank")
     boundaries = (0, *accumulate(lengths))
-    owner_plans = tuple(_pruned_owner_plan(owner, tasks, query_assignments, boundaries, causal)
+    ends_by_document = {}
+    for worker, tasks in enumerate(query_assignments):
+        for task in tasks:
+            ends = ends_by_document.setdefault(task.document, {})
+            ends[worker] = max(ends.get(worker, 0), task.end)
+    owner_plans = tuple(_pruned_owner_plan(owner, tasks, ends_by_document, boundaries, causal, size)
                         for owner, tasks in enumerate(query_assignments))
-    remote_key_tasks, spans, source_spans = tuple(zip(*owner_plans))
+    remote_key_tasks, spans, source_spans, hops = tuple(zip(*owner_plans))
     counts = tuple(sum(end - start for start, end in pieces) for pieces in spans)
     capacity = max(1, *counts)
-    consumers = _pruned_consumers(query_assignments, remote_key_tasks, causal)
-    hops = _consumer_hops(consumers, size)
     local_blocks, blocks = _pruned_execution_blocks(query_assignments, remote_key_tasks, rank, causal)
     return PrunedRingPlan(
         tuple(spans), tuple(source_spans), tuple(remote_key_tasks), counts, capacity, blocks,
@@ -241,34 +244,23 @@ def pruned_ring_plan(lengths: tuple[int, ...], size: int, rank: int, causal: boo
     )
 
 
-def _pruned_owner_plan(owner, key_tasks, query_assignments, boundaries, causal):
-    """Build one owner's remote KV tasks and their global/source spans."""
+def _pruned_owner_plan(owner, key_tasks, ends_by_document, boundaries, causal, size):
+    """Use the last visible query per worker to derive both spans and last remote consumer."""
     remote_tasks, spans, source_spans = [], [], []
-    source_offset = 0
+    source_offset = hops = 0
     for key in key_tasks:
-        remote_queries = [task for worker, tasks in enumerate(query_assignments) if worker != owner
-                          for task in tasks if task.document == key.document]
-        remote_end = max((task.end for task in remote_queries), default=key.start)
-        key_end = min(key.end, remote_end) if causal else (key.end if remote_queries else key.start)
+        key_end = key.start
+        for worker, end in ends_by_document[key.document].items():
+            if worker == owner or (causal and end <= key.start):
+                continue
+            hops = max(hops, (worker - owner) % size)
+            key_end = max(key_end, min(key.end, end)) if causal else key.end
         if key_end > key.start:
             remote_tasks.append(QueryTask(key.document, key.start, key_end))
             spans.append((boundaries[key.document] + key.start, boundaries[key.document] + key_end))
             source_spans.append((source_offset, source_offset + key_end - key.start))
         source_offset += key.length
-    return tuple(remote_tasks), tuple(spans), tuple(source_spans)
-
-
-def _pruned_consumers(query_assignments, remote_key_tasks, causal):
-    """List Ring workers that need each owner's pruned keys."""
-    return tuple(tuple(worker for worker, tasks in enumerate(query_assignments)
-                       if worker != owner and _document_blocks_between(tasks, remote_key_tasks[owner], causal))
-                 for owner in range(len(query_assignments)))
-
-
-def _consumer_hops(consumers, size):
-    """Find the maximum forward Ring distance needed by each key owner."""
-    return tuple(max(((consumer - owner) % size for consumer in workers), default=0)
-                 for owner, workers in enumerate(consumers))
+    return tuple(remote_tasks), tuple(spans), tuple(source_spans), hops
 
 
 def _pruned_execution_blocks(query_assignments, remote_key_tasks, rank, causal):

@@ -24,6 +24,8 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from hyper_parallel.components.attention_layout import validate_window_ranges
+
 if TYPE_CHECKING:
     from hyper_parallel.models.build_options import CompileConfig
 
@@ -203,6 +205,7 @@ class RuntimeInputAdapter(ABC):
     """
 
     requires_flattened_packed_batch: bool = False
+    requires_window_ranges: bool = False
 
     def prepare_packed_batch(self, batch: Mapping[str, Any]) -> dict[str, Any]:
         """Map model-owned media coordinates before the framework flattens tokens.
@@ -304,9 +307,16 @@ class PackedAttentionRuntime(RuntimeInputAdapter):
     remain with TextParallelBatch; this adapter does not shard document bounds.
     """
 
+    def __init__(self, *, window_padding: bool = False) -> None:
+        """Request global valid intervals from a collate-provided Boolean token_valid_mask."""
+        if not isinstance(window_padding, bool):
+            raise TypeError("window_padding must be boolean")
+        self.requires_window_ranges = window_padding
+
     def runtime_input_fields(self) -> tuple[str, ...]:
-        """Declare the two leading-zero FA length arguments."""
-        return ("cu_seq_lens_q", "cu_seq_lens_k")
+        """Declare the global FA length arguments and any padding intervals."""
+        fields = ("cu_seq_lens_q", "cu_seq_lens_k")
+        return fields + ("window_valid_ranges",) if self.requires_window_ranges else fields
 
     def build_runtime_inputs(self, *, batch: Mapping[str, Any], context: RuntimeInputContext) -> Mapping[str, Any]:
         """Read boundaries once per batch and preserve their global batch-major coordinates."""
@@ -331,7 +341,15 @@ class PackedAttentionRuntime(RuntimeInputAdapter):
         tokens = shape[0] * shape[1] * context.parallel_sizes["cp"]
         if boundaries[-1] != tokens:
             raise ValueError("Packed attention cu_seq_lens must cover the global batch token count")
-        return {"cu_seq_lens_q": boundaries, "cu_seq_lens_k": boundaries}
+        inputs = {"cu_seq_lens_q": boundaries, "cu_seq_lens_k": boundaries}
+        if self.requires_window_ranges:
+            ranges = batch.get("window_valid_ranges")
+            if isinstance(ranges, torch.Tensor):
+                ranges = ranges.tolist()
+            inputs["window_valid_ranges"] = validate_window_ranges(
+                ranges, shape[0], shape[1] * context.parallel_sizes["cp"],
+            )
+        return inputs
 
 
 class AttentionRuntime(RuntimeInputAdapter):
@@ -344,8 +362,15 @@ class AttentionRuntime(RuntimeInputAdapter):
             create_mask: bool,
             reset_mask: bool,
             sliding_window: int | None,
+            sliding_window_includes_self: bool = False,
     ) -> None:
-        """Store the attention representation and mask policy."""
+        """Interpret legacy widths as history, or opt into the attention kernel's inclusive width."""
+        if not isinstance(sliding_window_includes_self, bool):
+            raise TypeError("sliding_window_includes_self must be boolean")
+        if sliding_window_includes_self and sliding_window is not None:
+            if type(sliding_window) is not int or sliding_window < 1:
+                raise ValueError("An inclusive sliding_window must be a positive integer")
+            sliding_window -= 1
         self.mode = mode
         self.create_mask = create_mask
         self.reset_mask = reset_mask

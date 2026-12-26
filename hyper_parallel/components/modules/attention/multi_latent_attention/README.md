@@ -71,6 +71,11 @@ overlap: true
 这个对照仍收集完整 KV。对 `latent_kv_head`，在上投影前把每段 KV 的起点裁到
 `max(文档起点, 本段首个查询位置 - W + 1)`，避免展开窗口外的历史。全注意力保留完整因果前缀。
 
+[单层示例](../../../../../examples/torch/window_attention_cp.py) 支持 `--family mla` 配合
+`--heads 128 --hidden-size 7168 --q-lora-rank 1536 --kv-lora-rank 512`。
+通过 `--methods latent/all_gather latent/window_a2av latent/window_p2p` 指定对照顺序，
+加 `--check-gradients` 可在计时结束后逐个比较 CP 求和后的参数梯度。
+
 ## Latent CP 与前反向掩盖
 
 `expanded_ulysses` 先展开 Q/K/V 再通信；`latent_kv_head` 传输压缩 KV 和共享 K 位置通道，

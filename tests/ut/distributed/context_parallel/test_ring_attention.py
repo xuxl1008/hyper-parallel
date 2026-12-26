@@ -26,6 +26,8 @@ from hyper_parallel.distributed.context_parallel.ring_attention import (
     _merge_blocks, _RingContext, _RingExchange, _ring_context, ring_attention,
 )
 
+from hyper_parallel.distributed.context_parallel.ring_layout import AttentionBlock
+
 _RING_MODULE = importlib.import_module("hyper_parallel.distributed.context_parallel.ring_attention")
 
 
@@ -70,6 +72,55 @@ def _deferred_callbacks(waits):
         return SimpleNamespace(wait=finish)
 
     return send, receive
+
+
+class TestPackedIndices(unittest.TestCase):
+    """Exercise the exact per-segment N,T storage permutation used by NPU statistics."""
+
+    def test_segments_and_inverse(self):
+        """Skip contiguous Q rows, retain repeated keys, and invert every head index."""
+        cache = _RING_MODULE._PACKED_ROWS
+        cache.clear()
+        self.addCleanup(cache.clear)
+        blocks = (AttentionBlock(2, 4, 4, 6), AttentionBlock(4, 7, 2, 5))
+        device = torch.device("cpu")
+        with torch.inference_mode():
+            rows, keys, decode, qends, kends, qspan, kspan = _RING_MODULE._packed_indices(blocks, 3, device)
+        self.assertIsNone(rows)
+        self.assertIsNone(kspan)
+        self.assertFalse(decode.is_inference())
+        self.assertEqual((qends, kends, qspan), ((2, 5), (2, 5), (2, 5)))
+        self.assertEqual(keys.tolist(), [4, 5, 2, 3, 4])
+        self.assertEqual(decode.tolist(), [0, 2, 4, 1, 3, 5, 6, 9, 12, 7, 10, 13, 8, 11, 14])
+        encode = _RING_MODULE._packed_indices(blocks, 3, device, encode=True)[2]
+        torch.testing.assert_close(decode[encode], torch.arange(15))
+        self.assertEqual(cache.retained_bytes, (15 + 15 + 5) * 8)
+        self.assertIs(_RING_MODULE._packed_indices(blocks, 3, device)[2], decode)
+
+    def test_reuse_only_host_plan_across_directions_and_device_eviction(self):
+        """Clearing the tensor cache must free indices independently of host plan reuse."""
+        plan = _RING_MODULE._packed_row_plan
+        cache = _RING_MODULE._PACKED_ROWS
+        plan.cache_clear()
+        cache.clear()
+        self.addCleanup(plan.cache_clear)
+        self.addCleanup(cache.clear)
+        device = torch.device("cpu")
+        blocks = (AttentionBlock(2, 4, 4, 6), AttentionBlock(6, 7, 6, 8))
+        first = _RING_MODULE._packed_indices(blocks, 3, device)
+        reverse = _RING_MODULE._packed_indices(blocks, 3, device, encode=True)
+        self.assertEqual(plan.cache_info().hits, 1)
+        self.assertIs(first[0], reverse[0])
+        self.assertIsNone(first[1])
+        self.assertIs(first[3], reverse[3])
+        cache.clear()
+        self.assertEqual(cache.retained_bytes, 0)
+        with torch.inference_mode():
+            fresh = _RING_MODULE._packed_indices(blocks, 2, device)
+        self.assertIsNot(first[0], fresh[0])
+        self.assertFalse(fresh[0].is_inference())
+        self.assertEqual(fresh[2].numel(), 6)
+        torch.testing.assert_close(first[0], fresh[0])
 
 
 class TestRingArguments(unittest.TestCase):

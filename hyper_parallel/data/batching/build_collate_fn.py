@@ -33,7 +33,7 @@ from hyper_parallel.data.constants import (
     OMNI_CP_TOKEN_FIELDS,
 )
 from hyper_parallel.data.dataset_logging import get_dataset_logger
-from hyper_parallel.data.batching.packing import SamplePacker
+from hyper_parallel.data.batching.packing import SamplePacker, window_document_order
 
 logger = get_dataset_logger(__name__)
 
@@ -203,11 +203,38 @@ class TextPackingCollator:
 
     # Native sampler balancing assigns one row per selected sample.
     independent_rows: bool = False
+    swa_window: int | None = None
+    cp_size: int = 1
 
     def __post_init__(self) -> None:
         """Validate fixed padding before any samples are read."""
         _validate_padding_config(self.alignment_size, self.pad_to_length)
         _validate_padding_config(self.alignment_size, self.max_seq_len)
+        if self.swa_window is not None:
+            if type(self.swa_window) is not int or self.swa_window < 1:
+                raise ValueError("swa_window must be a positive integer")
+            if type(self.cp_size) is not int or self.cp_size < 1 or self.alignment_size % self.cp_size:
+                raise ValueError("cp_size must be positive and divide alignment_size")
+
+    def order_for_window(self, rows: Sequence[Sequence[Mapping[str, Any]]]) -> Sequence[Sequence[Mapping[str, Any]]]:
+        """Plan independent text documents before concatenation, using the common final row width.
+
+        Args:
+            rows: Already selected rows of unpadded text documents with document-local labels and positions.
+
+        Returns:
+            Rows with unchanged membership. Prepacked inputs keep their existing boundaries and order.
+        """
+        if self.swa_window is None or self.cp_size == 1 or not rows:
+            return rows
+        if any("cu_seq_lens" in sample for row in rows for sample in row):
+            return rows
+        lengths = [tuple(len(sample["input_ids"]) for sample in row) for row in rows]
+        longest = max(map(sum, lengths))
+        target = self.pad_to_length or (longest + (-longest) % self.alignment_size)
+        shard = target // self.cp_size
+        return [[row[i] for i in window_document_order(sizes, shard, self.swa_window)]
+                for row, sizes in zip(rows, lengths)]
 
     def mark_dynamic_inputs(self, inputs: Mapping[str, Any], labels: torch.Tensor | None) -> None:
         """Mark the final sequence axes when padding follows the longest packed row."""
@@ -247,7 +274,8 @@ class TextPackingCollator:
             raise ValueError("model_samples must contain at least one Online sample")
 
         if not self.independent_rows and not any("cu_seq_lens" in sample for sample in model_samples):
-            model_samples = [SamplePacker().pack_selected_samples(model_samples)]
+            ordered = self.order_for_window([model_samples])[0]
+            model_samples = [SamplePacker().pack_selected_samples(ordered)]
 
         padded_batch = _collate_packed_samples(
             model_samples, self.alignment_size, self.pad_to_length, self.max_seq_len,
@@ -453,6 +481,7 @@ def build_online_text_collate_fn(
         mesh_context: Any | None = None,
         pad_to_length: bool = True,
         max_seq_len: int | None = None,
+        swa_window: int | None = None,
 ) -> TextPackingCollator:
     """Build Online text collation shared by fixed N and dynamic K batching.
 
@@ -465,6 +494,7 @@ def build_online_text_collate_fn(
         pad_to_length: True pads every row to max_seq_len; False pads to the
             aligned maximum actual row length. Defaults to True.
         max_seq_len: Maximum packed row length supplied by the Trainer.
+        swa_window: Opt-in document ordering for independent causal sliding-window text samples.
 
     Returns:
         A collator producing one forward-backward batch.
@@ -475,6 +505,7 @@ def build_online_text_collate_fn(
     """
     alignment_size = _get_token_alignment_size(mesh_context)
     collate_fn = TextPackingCollator(alignment_size=alignment_size, max_seq_len=max_seq_len,
+                                    cp_size=int(getattr(mesh_context, "cp_size", 1)), swa_window=swa_window,
                                     pad_to_length=_get_pad_length(pad_to_length, max_seq_len))
 
     return collate_fn

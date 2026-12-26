@@ -46,7 +46,7 @@ class GatedMultiLatentAttentionModule(MultiLatentAttentionModule):
             self.use_nope = True
             self.g_proj = nn.Linear(
                 config.hidden_size, self.num_heads * self.v_head_dim,
-                bias=getattr(config, "attention_bias", False), dtype=getattr(config, "dtype", None),
+                bias=getattr(config, "attention_bias", False), dtype=self.o_proj.weight.dtype,
             )
             return
         if not getattr(module, "use_nope", False):

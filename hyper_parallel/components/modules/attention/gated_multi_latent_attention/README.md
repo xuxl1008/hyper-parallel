@@ -27,6 +27,14 @@ plan_overrides:
 strategy、ulysses_degree、overlap 和 kv_exchange 的选择及默认值见 [MLA 配置](../multi_latent_attention/README.md#yaml-配置)。
 CP1 使用 local 成员，仍执行 gate；overlap 开关只改变调度，不决定是否有 gate。
 
+## 因果滑窗
+
+TP1、CP>1 下，模型本身指定正整数 `sliding_window` 时，可设置 `ulysses_degree: 1` 和
+`kv_exchange: window_p2p` 或 `window_a2av`。沿用 [MLA 窗口计划](../multi_latent_attention/README.md#因果滑窗)，
+只传递同一文档的历史。NoPE 保留原始共享 K 分量，输出恢复到本地 token 后才乘 sigmoid gate。
+普通 MLA 的多 TP 邻卡支持不改变此变体的 TP1 限制。原生配置的滑窗 gate 与输出投影采用相同精度。
+默认 BF16，显式 dtype 和已转换的来源权重优先。
+
 ## 文件职责
 
 | 文件 | 作用 |

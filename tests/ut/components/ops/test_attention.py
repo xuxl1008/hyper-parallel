@@ -21,6 +21,7 @@ from types import SimpleNamespace
 import torch
 
 from hyper_parallel.components import ops as operators
+from hyper_parallel.components.ops.impl import _fusion_attention
 from tests.common.op_precision import check_case
 from tests.common.op_precision_suite import precision_cases
 
@@ -45,6 +46,23 @@ class TestAttentionPrecision(unittest.TestCase):
 
 class TestAttentionMasks(unittest.TestCase):
     """Public mask normalization must preserve global and packed document coordinates."""
+
+    def test_right_aligned_causal_mask_with_longer_keys(self) -> None:
+        """Feature: Rectangular causal attention on Ascend.
+        Description: Prepare a two-query suffix with four keys and an explicit padding mask.
+        Expectation: The mask encodes the offset once and the kernel cannot apply a second local cutoff.
+        """
+        query = torch.zeros(1, 2, 2, 8)
+        key = torch.zeros(1, 2, 4, 8)
+        mask = torch.tensor([[False, True, True, True]])
+        prepare = _fusion_attention._prepare_fusion_attention_context
+        context = prepare(SimpleNamespace(), query, key, key, mask, {})
+        expected = torch.tensor([[True, False, False, True], [True, False, False, False]])
+        torch.testing.assert_close(context.attention_mask[0, 0], expected)
+        self.assertEqual(context.next_tokens, 2147483647)
+        self.assertEqual(prepare(SimpleNamespace(), query, key, key, mask, {"next_tokens": 3}).next_tokens, 3)
+        self.assertEqual(prepare(SimpleNamespace(), query, query, query, None, {}).next_tokens, 0)
+        self.assertEqual(prepare(SimpleNamespace(), key, query, query, None, {}).next_tokens, 0)
 
     def setUp(self) -> None:
         """Restore process selections after each mask regression."""

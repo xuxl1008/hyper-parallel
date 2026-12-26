@@ -97,6 +97,22 @@ class MLAInputs:
     output_state: Any = None
 
 
+def _projection_dtype(config, window):
+    """Preserve the full-attention default and use BF16 for unspecified SWA projections."""
+    dtype = getattr(config, "dtype", None)
+    if window is None:
+        return dtype
+    if dtype is None:
+        dtype = getattr(config, "torch_dtype", None)
+    if dtype is None:
+        return torch.bfloat16
+    if isinstance(dtype, str):
+        dtype = getattr(torch, dtype.removeprefix("torch."), None)
+    if not isinstance(dtype, torch.dtype) or not dtype.is_floating_point:
+        raise ValueError("MLA SWA requires a floating-point dtype or torch_dtype")
+    return dtype
+
+
 class MultiLatentAttentionModule(nn.Module):
     """Transformers-compatible MLA using a fused latent projection.
 
@@ -271,7 +287,7 @@ class MultiLatentAttentionModule(nn.Module):
         hidden_size = config.hidden_size
         if not isinstance(hidden_size, int) or isinstance(hidden_size, bool) or hidden_size <= 0:
             raise ValueError("MLA hidden_size must be a positive integer")
-        dtype = getattr(config, "dtype", None)
+        dtype = _projection_dtype(config, self.sliding_window)
         bias = getattr(config, "attention_bias", False)
         self.linear_qkv = nn.Linear(
             hidden_size, self._q_latent_output_size + self._kv_latent_output_size, bias=bias, dtype=dtype,

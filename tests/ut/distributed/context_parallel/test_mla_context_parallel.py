@@ -361,6 +361,81 @@ class TestMLAContextParallel(unittest.TestCase):
                 for actual_grad, expected_grad in zip(actual_grads, expected_grads):
                     torch.testing.assert_close(actual_grad, expected_grad)
 
+    def test_window_mla_projection_dtype(self) -> None:
+        """Feature: Window MLA construction.
+        Description: Build MLA and gated MLA with and without a window and explicit precision.
+        Expectation: Explicit precision wins and only SWA defaults to BF16.
+        """
+        config = SimpleNamespace(num_attention_heads=4, hidden_size=16, q_lora_rank=8, kv_lora_rank=8,
+                                 qk_nope_head_dim=8, qk_rope_head_dim=4, v_head_dim=8, sliding_window=4)
+        for factory in (MultiLatentAttention, GatedMultiLatentAttention):
+            for dtype in (torch.bfloat16, torch.float32, torch.float16):
+                params = deepcopy(config)
+                if dtype == torch.float32:
+                    params.dtype = dtype
+                if dtype == torch.float16:
+                    params.torch_dtype = "float16"
+                layer = factory(config=params)
+                self.assertEqual({p.dtype for p in layer.parameters()}, {dtype})
+            params = deepcopy(config)
+            params.dtype = "torch.bfloat16"
+            self.assertEqual(factory(config=params).o_proj.weight.dtype, torch.bfloat16)
+            params.dtype = "int32"
+            with self.assertRaisesRegex(ValueError, "floating-point"):
+                factory(config=params)
+            params = deepcopy(config)
+            params.sliding_window = None
+            self.assertEqual(factory(config=params).o_proj.weight.dtype, torch.get_default_dtype())
+            params.sliding_window = 4
+            params.dtype = torch.float32
+            params.torch_dtype = "bfloat16"
+            self.assertEqual(factory(config=params).o_proj.weight.dtype, torch.float32)
+
+    def test_window_mla_tp_contract(self) -> None:
+        """Feature: Window MLA construction.
+        Description: Request two tensor shards with each window transport.
+        Expectation: MLA shards its heads and gated MLA rejects unsupported TP.
+        """
+        config = SimpleNamespace(num_attention_heads=4, hidden_size=16, q_lora_rank=8, kv_lora_rank=8,
+                                 qk_nope_head_dim=8, qk_rope_head_dim=4, v_head_dim=8, sliding_window=4)
+        for backend in ("window_a2av", "window_p2p"):
+            layer = MultiLatentAttention(config=config, context={"tp_size": 2, "cp_size": 2},
+                                         ulysses_degree=1, kv_exchange=backend)
+            self.assertEqual(layer.cp_plan.local_heads, 2)
+            with self.assertRaisesRegex(ValueError, "TP1"):
+                GatedMultiLatentAttention(config=config, context={"tp_size": 2, "cp_size": 2},
+                                          ulysses_degree=1, kv_exchange=backend)
+
+    def test_window_gather_selects_the_union_of_visible_keys(self) -> None:
+        """Feature: MLA latent up-projection.
+        Description: Enumerate visible keys for document fragments and multiple window widths.
+        Expectation: Selected rows, offsets and gradient multiplicities agree with the enumerated keys.
+        """
+        for ends in ((16,), (3, 9, 10, 16), (2, 4, 8, 12, 16)):
+            for width in (1, 2, 4, 5, 7, 16, 19):
+                source = torch.arange(16, dtype=torch.float64, requires_grad=True)
+                expected = torch.zeros_like(source)
+                for rank in range(4):
+                    start = rank * 4
+                    fragment = _causal_partition(ends, 4, rank, 1, window=width)
+                    selected = fragment.select(source, 0)
+                    visible = set()
+                    for query in range(start, start + 4):
+                        first = max(cut for cut in (0, *ends) if cut <= query)
+                        visible.update(range(max(first, query - width + 1), query + 1))
+                    self.assertEqual(selected.tolist(), sorted(visible))
+                    self.assertEqual(fragment.key_lengths[-1], len(visible))
+                    self.assertEqual(fragment.query_lengths[-1], 4)
+                    self.assertTrue(all(k - q == len(visible) - 4 for k, q in
+                                        zip(fragment.key_lengths, fragment.query_lengths)))
+                    expected[sorted(visible)] += 1
+                    selected.sum().backward()
+                torch.testing.assert_close(source.grad, expected)
+        batch = _causal_partition((16,), 4, 2, 2, window=3)
+        self.assertEqual((batch.key_begin, batch.key_end), (6, 12))
+        self.assertEqual(batch.key_lengths, (6, 12))
+        self.assertEqual(batch.query_lengths, (4, 8))
+
     def test_selective_kv_routes_preserve_batch_and_sum_consumers(self) -> None:
         """Feature: Selective causal KV distribution with repeated consumers.
 

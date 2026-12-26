@@ -391,8 +391,7 @@ class TestSparseLightningIndexerKL(unittest.TestCase):
                     kernel[0].return_value = (query, bank[:, 3:3+prefix].unsqueeze(2), weights,
                                               torch.ones(batch, length, 1, 512))
                     _SparseLightningIndexerKLLoss.apply(
-                        query, bank[:, 3:3+prefix], weights, torch.zeros(batch, 2, length, 512),
-                        torch.zeros(batch, prefix, 512), selected, torch.zeros(2), 1., 1., 4, 1, 0,
+                        query, bank[:, 3:3+prefix], weights, selected, torch.zeros(batch, length, 512), 1., 4, 1, 0,
                     )
                     kl_key = kernel[0].call_args.args[1]
                 for native_key in (indexer_key, kl_key):
@@ -557,6 +556,48 @@ class TestSparseLightningIndexerKLInterface(unittest.TestCase):
                 expected = dispatcher if dispatcher is not None else package_entry
                 self.assertIs(loader(), expected)
                 self.assertIs(loader(), expected)
+
+    def test_teacher_replay_retains_only_the_correct_microbatch_target(self):
+        """Reuse a complete teacher across replay and keep outstanding microbatches independent."""
+        self.addCleanup(DefaultDeviceType.set_device_type, DefaultDeviceType.get_device_type())
+        DefaultDeviceType.set_device_type("cpu")
+        cases = [(((0, 4, 0, 2, 0),), [[-1], [0], [0], [1]]),
+                 (((0, 1, 0, 0, 1), (1, 3, 0, 1, 0), (3, 5, 1, 2, 0)), [[-1], [-1], [0], [-1], [1]])]
+
+        def teacher(query, _key, selected, *_args):
+            return query[:, 0, :, :1].detach().expand_as(selected).contiguous()
+
+        def kernel(q, k, w, _ids, target, **_kwargs):
+            dq = q * target[..., :1]
+            return dq, k, w, torch.ones_like(target)
+
+        for segments, ids in cases:
+            for cache in (True, False):
+                with self.subTest(packed=len(segments) > 1, cache=cache):
+                    length = len(ids)
+                    key = torch.ones(1, 2, 4)
+                    weights = torch.ones(1, length, 2)
+
+                    def region(value):
+                        return kl_ops.sparse_lightning_indexer_kl_loss(
+                            value, key, weights, value.transpose(1, 2), key, torch.tensor([ids]),
+                            torch.zeros(2), .5, 1., 2, 2, segments, cache_teacher=cache,
+                        )
+
+                    inputs = [torch.full((1, length, 2, 4), val, requires_grad=True) for val in (1., 2.)]
+                    with patch.object(kl_ops, "causal_attention_teacher", side_effect=teacher) as targets, \
+                            patch.object(kl_ops, "_load_kl_ops", return_value=(kernel, None)), \
+                            patch.object(kl_ops, "_kl_metadata", return_value=({}, None)), \
+                            patch.object(kl_ops, "_tnd_kl_metadata", return_value=({}, None)):
+                        outputs = [checkpoint(region, x, use_reentrant=False) for x in inputs]
+                        for loss in reversed(outputs):
+                            loss.backward()
+                    self.assertEqual(targets.call_count, (2 if cache else 4) * (1 if length == 4 else 2))
+                    for x in inputs:
+                        expected = x.detach().square() / length
+                        if length == 5:
+                            expected[:, 0].zero_()
+                        torch.testing.assert_close(x.grad, expected)
 
     def test_underflow_recovery_preserves_selective_checkpoint_cache(self):
         """Recover underflowed probabilities during strict SAC replay."""

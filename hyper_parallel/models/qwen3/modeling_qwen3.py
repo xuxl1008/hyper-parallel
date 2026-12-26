@@ -44,10 +44,14 @@ from transformers.utils import TransformersKwargs, auto_docstring, can_return_tu
 from transformers.utils.generic import merge_with_config_defaults
 from transformers.utils.output_capturing import capture_outputs
 
+from hyper_parallel.components.attention_layout import (
+    PACKED_SEQUENCE_ARGUMENTS, resolve_packed_sequence_lengths, valid_token_ranges, validate_window_ranges,
+)
 from hyper_parallel.components.modules import GroupedQueryAttention, MLP, RMSNorm, RotaryEmbedding
 from hyper_parallel.components.modules.attention.grouped_query_attention.grouped_query_attention import (
     GroupedQueryAttentionModule,
 )
+from hyper_parallel.distributed.context_parallel.window_attention import WINDOW_EXCHANGES
 from hyper_parallel.models import HyperAutoModelForCausalLM
 
 
@@ -113,6 +117,20 @@ def _rotary_config(config: Qwen3Config) -> _RotaryConfig:
     )
 
 
+def _full_attention_documents(options, ranges, width):
+    """Isolate each padding span as a document in full layers, preserving all earlier boundaries."""
+    total = len(ranges) * width
+    query, key = resolve_packed_sequence_lengths(options, total, total)
+    if query != key:
+        raise ValueError("Qwen3 CP requires identical query and key document ends")
+    ends = set(query or ())
+    for i, (low, high) in enumerate(ranges):
+        ends.update(i * width + cut for cut in (low, high, width) if cut)
+    result = {name: value for name, value in options.items() if name not in PACKED_SEQUENCE_ARGUMENTS}
+    result["actual_seq_len"] = tuple(sorted(ends))
+    return result
+
+
 class Qwen3DecoderLayer(GradientCheckpointingLayer):
     """Run Qwen3 attention and MLP with pre-normalization and residual connections."""
 
@@ -137,6 +155,14 @@ class Qwen3DecoderLayer(GradientCheckpointingLayer):
         attention_config.sliding_window = (
             config.sliding_window if config.layer_types[layer_idx] == "sliding_attention" else None
         )
+        strategy = getattr(config, "swa_cp_strategy", None)
+        if strategy is not None and config.layer_types[layer_idx] == "sliding_attention":
+            if strategy not in WINDOW_EXCHANGES or not attention_config.sliding_window:
+                raise ValueError("Qwen3 SWA requires window_a2av or window_p2p and a positive sliding_window")
+            attention_config.ulysses_cp_size = attention_config.ring_cp_size = 1
+            attention_config.ring_cp_load_balance = False
+            attention_config.kv_cp_size = (context or {}).get("cp_size", 1)
+            attention_config.kv_cp_strategy = strategy
         self.self_attn = GroupedQueryAttention(config=attention_config, fuse_qkv=False, context=context)
         self.mlp = MLP(
             config=_MLPConfig(config.hidden_size, config.intermediate_size, config.hidden_act),
@@ -226,6 +252,8 @@ class Qwen3Model(Qwen3PreTrainedModel):
             self.rotary_emb = RotaryEmbedding(config=_rotary_config(config), context=context)
         self.gradient_checkpointing = False
         self.has_sliding_layers = "sliding_attention" in self.config.layer_types
+        self.neighbor_swa = (self.has_sliding_layers and getattr(config, "swa_cp_strategy", None) is not None
+                             and (context or {}).get("cp_size", 1) > 1)
 
         # Initialize weights and apply final processing
         self.post_init()
@@ -253,13 +281,37 @@ class Qwen3Model(Qwen3PreTrainedModel):
         if use_cache and past_key_values is None:
             past_key_values = DynamicCache(config=self.config)
 
+        if self.neighbor_swa and past_key_values is not None:
+            raise ValueError("Qwen3 neighbor SWA requires training without a KV cache")
         if position_ids is None:
             past_seen_tokens = past_key_values.get_seq_length() if past_key_values is not None else 0
+            if self.neighbor_swa:
+                past_seen_tokens = self.layers[0].self_attn.cp_context.rank * inputs_embeds.shape[1]
             position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens
             position_ids = position_ids.unsqueeze(0)
 
         # It may already have been prepared by e.g. `generate`
-        if not isinstance(causal_mask_mapping := attention_mask, dict):
+        causal_mask_mapping = attention_mask
+        window_ranges = None
+        full_kwargs = kwargs
+        if self.neighbor_swa and kwargs.get("window_valid_ranges") is not None:
+            if attention_mask is not None:
+                raise ValueError("Pass window_valid_ranges or attention_mask, not both")
+            width = inputs_embeds.shape[1] * self.layers[0].self_attn.cp_context.size
+            window_ranges = validate_window_ranges(kwargs.pop("window_valid_ranges"), inputs_embeds.shape[0], width)
+            full_kwargs = _full_attention_documents(kwargs, window_ranges, width)
+        if self.neighbor_swa and not isinstance(attention_mask, dict):
+            # The CP kernels apply causality and document resets. Compute global padding
+            # intervals just once, while full layers retain the original key mask.
+            if attention_mask is not None:
+                cp = self.layers[0].self_attn.cp_context
+                if (attention_mask.shape != (inputs_embeds.shape[0], inputs_embeds.shape[1] * cp.size)
+                        or kwargs.get("attention_mask_kind") == "qk"):
+                    raise ValueError("Qwen3 neighbor SWA expects a global Boolean padding mask")
+                window_ranges = valid_token_ranges(attention_mask)
+                kwargs["attention_mask_kind"] = "padding"
+            causal_mask_mapping = {"full_attention": attention_mask, "sliding_attention": None}
+        if not isinstance(causal_mask_mapping, dict):
             # Prepare mask arguments
             mask_kwargs = {
                 "config": self.config,
@@ -280,6 +332,9 @@ class Qwen3Model(Qwen3PreTrainedModel):
         position_embeddings = self.rotary_emb(hidden_states, position_ids)
 
         for i, decoder_layer in enumerate(self.layers[: self.config.num_hidden_layers]):
+            layer_kwargs = full_kwargs
+            if window_ranges is not None and self.config.layer_types[i] == "sliding_attention":
+                layer_kwargs = dict(kwargs, window_valid_ranges=window_ranges)
             hidden_states = decoder_layer(
                 hidden_states,
                 attention_mask=causal_mask_mapping[self.config.layer_types[i]],
@@ -287,7 +342,7 @@ class Qwen3Model(Qwen3PreTrainedModel):
                 position_ids=position_ids,
                 past_key_values=past_key_values,
                 use_cache=use_cache,
-                **kwargs,
+                **layer_kwargs,
             )
 
         hidden_states = self.norm(hidden_states)

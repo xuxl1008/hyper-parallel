@@ -52,16 +52,18 @@ CP 与 TP 使用各自的通信组；SP 通过 `sequence_parallel` 开启。
 - KL 与 CSA2 一样按本地 query 数取均值，通过已有辅助损失机制训练 indexer。
   LM loss、标签及监督 mask 沿用原模型和公共 Trainer，不新增专用处理。
 
-CP 在源 rank 完成 indexer 池化，再与主 attention 的原始 KV／latent bank 合并为一次 AllGather。
+CP 在源 rank 完成 indexer 池化，默认与主 attention 的原始 KV／latent bank 合并为一次 AllGather。
 跨 rank 的池化块复用 CSA2 的边界交换；B2 和 packed 下按文档边界分配完整块。
-尚未实现 Ulysses/混合 CP 或选择性 A2Av。
+B1 可显式设置 `config.sparse_cp_exchange = "prefix_a2av"`，按目的 rank 的文档范围合并发送所需原始行和完整池化块。
+稀疏选块需要同文档的全部可见前缀，可能涉及多个前驱。反向通过逆向 AllToAllV 回源并归并梯度。
+B>1 使用默认 `"allgather"`。暂不支持 Ulysses 和混合 CP。
 当前支持零 dropout 的训练路径，不支持 KV cache 和自定义 mask；任意带洞/左 padding 输入不在此接口范围。
 完整模型的 packed 接入只覆盖 indexed-attention 文本层，混合循环层、PLE 和多模态分片需分别验证。
 
 ## 重计算与前向覆盖
 
 模块族参数 `overlap: true` 可让联合 KV/pooled-bank AG 覆盖主 Q 的 down/up/吸收投影和 index Q/weights，默认关闭。
-收集完成后才选块和执行 attention；反向仍复用原 SUM ReduceScatter，不表示新增了反向覆盖。
+收集完成后才选块和执行 attention。默认 AllGather 的反向仍复用 SUM ReduceScatter。
 full 层的 `pool_size=1` 保留同步路径；shared 层可用本层 Q 覆盖本层 KV AG。
 
 需要保存 teacher 时，复用已有 activation checkpoint 配置，无需新增缓存开关：
@@ -108,3 +110,5 @@ packed/CP 复用 `CSATNDPlan` 的独立 Q/K 累计长度；不新增框架外的
 
 `native` 参考保留源模型的候选范围：QSA 对当前可见块做 TopK，GLM 对整文档块打分并屏蔽未来块。
 并列分数的具体块集合仍取决于设备的 TopK 实现；融合后端和 BF16 近边界路由不保证逐项一致。
+
+For `prefix_a2av`, the CP mesh and process group must have the same rank order.

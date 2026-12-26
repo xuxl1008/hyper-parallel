@@ -18,6 +18,8 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
+from functools import lru_cache
+from itertools import permutations
 from typing import Any
 
 import torch
@@ -107,6 +109,92 @@ class FirstFitPackingSelector(PackingSelector):
         if input_ids and isinstance(input_ids[0], Sequence):
             input_length = len(input_ids[0])
         return input_length
+
+
+def _window_cost(lengths, shard, window):
+    """Count visible pairs, history, active CP cuts and document fragments on the busiest shard."""
+    def area(n):
+        width = min(n, window)
+        return width * (width + 1) // 2 + (n - width) * window
+
+    peak = pairs = history = edges = offset = fragments = most_fragments = 0
+    for length in lengths:
+        start = 0
+        while start < length:
+            end = min(length, start + shard - offset)
+            pairs += area(end) - area(start)
+            fragments += 1
+            offset += end - start
+            start = end
+            if offset == shard:
+                peak = max(peak, pairs)
+                most_fragments = max(most_fragments, fragments)
+                offset = pairs = fragments = 0
+                if end < length:
+                    history += min(end, window - 1)
+                    edges += 1
+    return max(peak, pairs), history, edges, max(most_fragments, fragments)
+
+
+def _window_candidates(lengths, shard):
+    """Search tiny rows exactly, then bound candidate count for larger rows."""
+    source = tuple(range(len(lengths)))
+    if len(source) <= 5:
+        yield from permutations(source)
+        return
+    ascending = tuple(sorted(source, key=lengths.__getitem__))
+    yield ascending
+    yield ascending[::-1]
+    yield source[::-1]
+    # Try longest fits first to complete a shard, without unbounded quadratic scans.
+    if len(source) <= 128:
+        remaining = list(ascending)
+        ordered = []
+        used = 0
+        while remaining:
+            space = shard - used
+            pos = next((i for i in range(len(remaining) - 1, -1, -1) if lengths[remaining[i]] <= space), -1)
+            index = remaining.pop(pos)
+            ordered.append(index)
+            used = (used + lengths[index]) % shard
+        yield tuple(ordered)
+        for i in range(min(16, len(source) - 1)):
+            yield source[:i] + (i + 1, i) + source[i + 2:]
+
+
+def window_document_order(lengths: tuple[int, ...], shard: int, window: int) -> tuple[int, ...]:
+    """Reorder independent documents within an already selected text row for one-hop causal SWA.
+
+    Args:
+        lengths: Unpadded document lengths in source order.
+        shard: Physical length on each CP rank after batch alignment.
+        window: Causal width including the query itself.
+
+    Returns:
+        Source indices. Require fewer active cuts with no increase in total history,
+        peak visible pairs or peak fragment count. Equal-cost layouts keep source order.
+    """
+    if not lengths or any(type(n) is not int or n <= 0 for n in (shard, window, *lengths)):
+        raise ValueError("Expected positive integer lengths, CP shard and window")
+    return _cached_window_order(lengths, shard, window)
+
+
+@lru_cache(maxsize=128)
+def _cached_window_order(lengths, shard, window):
+    # A bool and an int can share the same tuple key. Validate before looking up the cache.
+    order = tuple(range(len(lengths)))
+    if len(order) == 1 or sum(lengths) <= shard or window == 1 or window - 1 > shard:
+        return order
+    peak, total, edges, most_fragments = _window_cost(lengths, shard, window)
+    if not edges:
+        return order
+    best = (edges, total, peak)
+    for candidate in _window_candidates(lengths, shard):
+        busy, rows, cuts, fragments = _window_cost((lengths[i] for i in candidate), shard, window)
+        if (cuts < edges and busy <= peak and rows <= total and fragments <= most_fragments
+                and (cuts, rows, busy) < best):
+            order, best = candidate, (cuts, rows, busy)
+    return order
 
 
 class SamplePacker:

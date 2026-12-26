@@ -67,6 +67,8 @@ class TestSequenceDispatch(unittest.TestCase):
         ((0, 1, 2, 3, 4), 1, 2),
         ((0, 3, 6, 8), 4, 1),
         ((0, 4, 16), 4, 2),
+        ((0, 3, 18, 23, 32), 8, 4),
+        ((0, 4, 12, 17, 20), 5, 3),
     )
 
     def test_cache_evicts_by_storage_bytes_and_skips_oversized_values(self):

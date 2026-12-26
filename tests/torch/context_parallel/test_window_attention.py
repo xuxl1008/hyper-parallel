@@ -21,6 +21,12 @@ from tests.common.mark_utils import arg_mark
 
 
 @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="allcards", essential_mark="essential")
+def test_sparse_prefix_gloo() -> None:
+    """Verify unpadded raw and compressed prefixes for Qwen Sparse and shared KPool."""
+    torchrun_case(str(Path(__file__).with_name("_test_sparse_prefix.py")), "test_sparse_prefix_gloo", num_proc=4)
+
+
+@arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="allcards", essential_mark="essential")
 def test_window_attention_gloo() -> None:
     """Feature: Neighbor exchange on CPU.
     Description: Run packed and padded attention with four ranks and trace a fixed AllToAllV route.

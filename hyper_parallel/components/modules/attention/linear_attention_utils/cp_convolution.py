@@ -21,6 +21,7 @@ from torch import nn
 
 from hyper_parallel.core.dtensor.device_mesh import DeviceMesh
 from hyper_parallel.core.utils import communication
+from hyper_parallel.distributed.context_parallel.sequence_dispatch import sliding_window_halos
 from hyper_parallel.components.modules.attention.linear_attention_utils.sequence_layout import PackedSequenceInfo
 from hyper_parallel.components.functional.linear_attention_convolution import run_causal_short_conv
 
@@ -54,7 +55,7 @@ def causal_convolutions_with_halo(
             run_causal_short_conv(tensor, convolution, sequence_info=sequence_info)
             for tensor, convolution in zip(projected, convolutions)
         )
-    packed_halo = exchange_convolution_halo(projected, halo_width, cp_mesh, cp_rank, cp_size)
+    packed_halo = exchange_convolution_halo(projected, halo_width, cp_mesh, cp_rank, cp_size, sequence_info)
     halos = torch.split(packed_halo, [tensor.shape[-1] for tensor in projected], dim=-1)
     if cp_rank == 0 and sequence_info is None:
         # Like a packed document start, rank zero has no preceding tokens. Extra zeros
@@ -71,6 +72,7 @@ def causal_convolutions_with_halo(
 
 def exchange_convolution_halo(
     projected: tuple[torch.Tensor, ...], halo_width: int, cp_mesh: DeviceMesh, cp_rank: int, cp_size: int,
+    sequence_info: Optional[PackedSequenceInfo] = None,
 ) -> torch.Tensor:
     """Exchange preceding tokens once for all local projections.
 
@@ -80,6 +82,7 @@ def exchange_convolution_halo(
         cp_mesh: Mesh ordered along the sequence.
         cp_rank: Local sequence rank.
         cp_size: Number of sequence ranks.
+        sequence_info: Global document boundaries and this rank's token interval, if packed.
     """
     if projected[0].shape[1] < halo_width:
         raise ValueError(
@@ -87,11 +90,23 @@ def exchange_convolution_halo(
             f"{projected[0].shape[1]} < {halo_width}."
         )
 
-    packed_tail = torch.cat(
-        [tensor[:, -halo_width:, :] for tensor in projected],
-        dim=-1,
-    ).contiguous()
-    return _exchange_previous_rank_halo(packed_tail, cp_mesh, cp_rank, cp_size)
+    length = projected[0].shape[1]
+    send = receive = halo_width
+    if sequence_info is not None:
+        if sequence_info.start != cp_rank * length or sequence_info.length != length:
+            raise ValueError("ShortConv packed metadata must match the local CP interval")
+        widths = sliding_window_halos(sequence_info.global_offsets, length, cp_size, halo_width + 1)
+        if not any(widths):
+            channels = sum(tensor.shape[-1] for tensor in projected)
+            return projected[0].new_zeros((projected[0].shape[0], halo_width, channels))
+        receive, send = widths[cp_rank:cp_rank + 2]
+    packed_tail = torch.cat([tensor[:, length - send:] for tensor in projected], dim=-1).contiguous()
+    halo = _exchange_previous_rank_halo(packed_tail, cp_mesh, cp_rank, cp_size, receive)
+    # Keep the fixed-width consumer contract, including a zero-size backward
+    # edge when this worker only sends the tail of its final document.
+    if receive < halo_width:
+        halo = torch.nn.functional.pad(halo, (0, 0, halo_width - receive, 0))
+    return halo
 
 
 def _exchange_previous_rank_halo(
@@ -99,6 +114,7 @@ def _exchange_previous_rank_halo(
     cp_mesh: DeviceMesh,
     cp_rank: int,
     cp_size: int,
+    receive_width: int,
 ) -> torch.Tensor:
     """Send a causal-convolution halo only to the next CP rank.
 
@@ -107,6 +123,7 @@ def _exchange_previous_rank_halo(
         cp_mesh: Sequence-ordered CP device mesh.
         cp_rank: Rank index within the CP mesh.
         cp_size: Number of ranks in the CP mesh.
+        receive_width: Same-document history needed by this rank.
     """
     if cp_size == 1:
         return torch.zeros_like(tail)
@@ -126,7 +143,7 @@ def _exchange_previous_rank_halo(
 
     output_splits = [0] * cp_size
     if cp_rank > 0:
-        output_splits[rank_to_group_index[rank_list[cp_rank - 1]]] = halo_width
+        output_splits[rank_to_group_index[rank_list[cp_rank - 1]]] = receive_width
 
     exchange_output = communication.differentiable_all_to_all_single(
         exchange_input,
@@ -134,6 +151,6 @@ def _exchange_previous_rank_halo(
         output_splits,
         group=cp_group,
     )
-    if cp_rank == 0:
-        return torch.zeros_like(tail) + exchange_output.sum().to(tail.dtype) * 0
+    if cp_rank == 0 and receive_width:
+        return tail.new_zeros((tail.shape[0], receive_width, tail.shape[2])) + exchange_output.sum()
     return exchange_output.permute(1, 0, 2).contiguous()

@@ -21,6 +21,7 @@ from typing import Any
 
 import torch
 
+from hyper_parallel.components.attention_layout import valid_token_ranges
 from hyper_parallel.trainer.runtime.monitor.interface import report_statistics
 from hyper_parallel.data.batching.runtime_input import (
     AttentionRuntime,
@@ -324,6 +325,7 @@ class TextParallelBatch:
             create_mask=create_attention_mask,
             reset_mask=resolved_reset_attention_mask,
             sliding_window=sliding_window,
+            sliding_window_includes_self=self.data_config.get("sliding_window_includes_self", False),
         )
 
     @staticmethod
@@ -390,6 +392,13 @@ class TextParallelBatch:
                 reset_position_ids=self.reset_position_ids, labels_are_shifted=self.labels_are_shifted,
             )
         cp_local_batch = self.cp_sharder.shard(cp_input)
+        if (cp_local_batch is not None and self.runtime_input_adapter is not None
+                and self.runtime_input_adapter.requires_window_ranges):
+            # The token mask has already been sliced. Derive the *global* intervals from the original batch.
+            if "token_valid_mask" not in cp_input:
+                raise ValueError("window_padding requires an explicit Boolean token_valid_mask from collate")
+            ranges = valid_token_ranges(cp_input["token_valid_mask"])
+            cp_local_batch["window_valid_ranges"] = torch.tensor(ranges, dtype=torch.int64, device="cpu")
         parallel_batch = self.tp_broadcaster.broadcast(
             cp_local_batch,
             cu_seq_lens,
@@ -543,6 +552,9 @@ class TextParallelBatch:
         loss_mask = (targets >= 0).to(dtype=torch.int64)
         if "loss_mask" in parallel_batch:
             loss_mask = loss_mask * parallel_batch["loss_mask"]
+
+        if "window_valid_ranges" in parallel_batch:
+            loss_mask = loss_mask * parallel_batch["token_valid_mask"]
 
         # A source-side label shift already shifted the EOD/supervision mask.
         if self.eod_mask_loss and (self.labels_are_shifted or "shift_labels" not in parallel_batch):

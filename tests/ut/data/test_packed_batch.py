@@ -20,7 +20,10 @@ from unittest.mock import patch
 
 import torch
 
+from hyper_parallel.data.batching.build_collate_fn import build_online_text_collate_fn
 from hyper_parallel.data.batching.get_batch import OmniParallelBatch, TextParallelBatch
+from hyper_parallel.data.batching.packing import window_document_order
+from hyper_parallel.data.batching.runtime_input import PackedAttentionRuntime
 from hyper_parallel.data.parallel.dataloader_parallel import DataLoaderParallelContext
 from hyper_parallel.distributed.encoder_parallel.batch_input import EncoderParallelInputAdapter
 from hyper_parallel.models.deepseek_v41.data.image_processor import image_token_types
@@ -30,6 +33,40 @@ from hyper_parallel.models.deepseek_v41.components.vision_attention import build
 
 class TestPackedBatchFlattening(unittest.TestCase):
     """Logical rows keep their tokens, positions and supervision through CP/TP."""
+
+    def test_window_ordering_preserves_documents_and_alignment(self) -> None:
+        """Use the same selected documents but cut the row at a document boundary."""
+        mesh = SimpleNamespace(cp_size=2, tp_size=2)
+        ordered = build_online_text_collate_fn(mesh, pad_to_length=False, swa_window=4)
+        default = build_online_text_collate_fn(mesh, pad_to_length=False)
+        samples = [{"input_ids": torch.full((length,), value), "labels": torch.full((length,), value + 10)}
+                   for value, length in enumerate((3, 7, 5))]
+        original = default(samples)
+        result = ordered(samples)
+        self.assertEqual(original["cu_seq_lens"].tolist(), [0, 3, 10, 15, 16])
+        self.assertEqual(result["cu_seq_lens"].tolist(), [0, 3, 8, 15, 16])
+        self.assertEqual(result["input_ids"][0, :15].tolist(), [0] * 3 + [2] * 5 + [1] * 7)
+        torch.testing.assert_close(result["labels"][0, :15], result["input_ids"][0, :15] + 10)
+        self.assertEqual(result["labels"][0, -1].item(), -100)
+        rows = ordered.order_for_window([samples, samples[:1]])
+        self.assertIs(rows[1][0], samples[0])
+        self.assertIs(rows[0][1], samples[2])
+        self.assertEqual(default(samples)["cu_seq_lens"].tolist(), [0, 3, 10, 15, 16])
+
+    def test_window_ordering_uses_real_cuts(self) -> None:
+        """Preserve source order on ties, wide windows and already aligned layouts."""
+        self.assertEqual(window_document_order((13651, 7020, 3902), 6144, 2048), (0, 1, 2))
+        lengths = (1024, 1536, 2048, 2560, 5120, 4608, 4096, 3584)
+        self.assertEqual(window_document_order(lengths, 6144, 2048), (4, 0, 5, 1, 6, 2, 7, 3))
+        self.assertEqual(window_document_order((13651, 7020, 3902), 3072, 2048), (0, 1, 2))
+        for width in (1, 3, 10):
+            self.assertEqual(window_document_order((3, 5, 7), 8, width), (0, 1, 2))
+        with self.assertRaisesRegex(ValueError, "positive"):
+            window_document_order((3, 0), 4, 3)
+        self.assertEqual(window_document_order((1, 2), 4, 3), (0, 1))
+        for invalid in ((True, 2), (1, 2.0)):
+            with self.assertRaises(ValueError):
+                window_document_order(invalid, 4, 3)
 
     @staticmethod
     def _runtime(context, *, reset=False, shifted=True):
@@ -41,6 +78,56 @@ class TestPackedBatchFlattening(unittest.TestCase):
                 include_position_ids=False, include_image_sequence_start=False,
             ),
         )
+
+    def test_window_padding_across_cp_tp(self) -> None:
+        """Keep global intervals, masked prompts and separate physical batch rows on every shard."""
+        tokens = torch.arange(16).view(2, 8)
+        valid = (tokens >= 2) & (tokens < 13)
+        labels = tokens.clone()
+        labels[0, 3] = -100
+        batch = {"input_ids": tokens, "labels": labels, "cu_seq_lens": torch.tensor([0, 5, 8, 16]),
+                 "token_valid_mask": valid, "loss_mask": torch.full_like(tokens, 0.25, dtype=torch.float)}
+        adapter = PackedAttentionRuntime(window_padding=True)
+        self.assertIn("window_valid_ranges", adapter.runtime_input_fields())
+        self.assertNotIn("window_valid_ranges", PackedAttentionRuntime().runtime_input_fields())
+        for rank in (0, 1):
+            wire = []
+            source = DataLoaderParallelContext(cp_world_size=2, cp_rank=rank, tp_world_size=2, tp_rank=0,
+                                               tp_group=object())
+            peer = DataLoaderParallelContext(cp_world_size=2, cp_rank=rank, tp_world_size=2, tp_rank=1,
+                                             tp_group=source.tp_group, build_on_rank=lambda: False)
+            for context in (source, peer):
+                runtime = self._runtime(context)
+                runtime.runtime_input_adapter = adapter
+
+                def broadcast(tensor, group_src, group):
+                    self.assertIs(group, source.tp_group)
+                    self.assertEqual(group_src, 0)
+                    if context is source:
+                        wire.append(tensor.clone())
+                    else:
+                        tensor.copy_(wire.pop(0))
+
+                with patch("hyper_parallel.data.parallel.batch_parallel.dist.broadcast", side_effect=broadcast):
+                    model, loss = runtime(iter([batch]) if context is source else None)
+                self.assertEqual(model["window_valid_ranges"], ((2, 8), (0, 5)))
+                self.assertEqual(model["cu_seq_lens_q"], (0, 5, 8, 16))
+                self.assertEqual(model["cu_seq_lens_q"], model["cu_seq_lens_k"])
+                self.assertIsNone(model["attention_mask"])
+                local = slice(rank * 4, rank * 4 + 4)
+                torch.testing.assert_close(model["input_ids"], tokens[:, local])
+                expected = (valid & (labels >= 0)).float() * 0.25
+                torch.testing.assert_close(loss["loss_mask"], expected[:, local])
+            self.assertFalse(wire)
+
+    def test_window_padding_requires_explicit_validity(self) -> None:
+        """Supervision alone cannot identify the padding interval."""
+        runtime = self._runtime(DataLoaderParallelContext())
+        runtime.runtime_input_adapter = PackedAttentionRuntime(window_padding=True)
+        batch = {"input_ids": torch.arange(8)[None], "labels": torch.full((1, 8), -100),
+                 "cu_seq_lens": torch.tensor([0, 8])}
+        with self.assertRaisesRegex(ValueError, "token_valid_mask"):
+            runtime(iter([batch]))
 
     def test_multiple_rows_keep_documents_positions_and_masks_across_cp_tp(self):
         """Check arbitrary logical B and CP boundaries crossing rows and odd documents."""

@@ -90,3 +90,7 @@ def test_dense_and_sliding_window_masks_match_reference():
     expected[3, :3] = False
     torch.testing.assert_close(mask[0, 0], expected)
     torch.testing.assert_close(swa[0, 0], expected & (positions[:, None] - positions[None, :] <= 1))
+    for window in (1, 2, 4):
+        settings.update(sliding_window=window, sliding_window_includes_self=True)
+        _, inclusive = AttentionRuntime(**settings)._build_dense_attention_masks(**args)
+        torch.testing.assert_close(inclusive[0, 0], expected & (positions[:, None] - positions[None, :] < window))

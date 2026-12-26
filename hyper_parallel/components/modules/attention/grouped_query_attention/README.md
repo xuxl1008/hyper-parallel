@@ -118,7 +118,33 @@ valid). Interior holes, pairwise masks and additive biases are unsupported.
 The attention output is restored to the physical layout before the output
 projection. Exclude padding positions from the loss even if the layer has a bias.
 
-See the [shared planner](../../../../distributed/context_parallel/window_attention.py).
+For native Qwen3, set `config.swa_cp_strategy = "window_a2av"` or `"window_p2p"`,
+`config.use_cache = False` and configure the existing sliding layers and width.
+Full layers retain their own CP settings, e.g. `config.ulysses_cp_size = 8`.
+With `TextParallelBatch` in compressed mode,
+`PackedAttentionRuntime(window_padding=True)` converts a collate-provided
+Boolean `token_valid_mask` to global intervals before TP broadcast. It preserves
+valid prompt tokens regardless of their loss labels. For legacy dense mask
+comparisons, `sliding_window_includes_self=True` in the data config converts
+the same W into W−1 history tokens. The default dense mask convention is unchanged.
+
+To shrink the physical sequence for all layers, start with unpadded samples.
+`TextPackingCollator(pad_to_length=None, alignment_size=tp * cp)` packs a
+flat group into one row and aligns the longest row in the batch. It retains
+padding already present inside a sample. Keep document boundaries and pass
+an explicit Boolean `token_valid_mask` per sample for window compaction.
+The [mixed Qwen3 training example](../../../../../examples/torch/window_attention_train.py)
+compares fixed and dynamic lengths with matched documents and supervised tokens.
+To compare transports on the same packed input, use
+`--cases packed/window_a2av packed/window_a2av_native packed/window_p2p packed/ulysses`.
+Add `--deterministic` to require deterministic kernels for a numerical check.
+
+See the [shared planner](../../../../distributed/context_parallel/window_attention.py)
+and [Ascend benchmark](../../../../../examples/torch/window_attention_cp.py).
+Pass `--family gqa --profile-dir traces --profile-ranks 0 3 7` on eight ranks
+for a separate five-step trace. Use `--check-gradients` to compare CP-summed
+parameter gradients outside the timed region. The first entry in `--methods`
+is the numerical reference.
 
 ## Supported layouts
 

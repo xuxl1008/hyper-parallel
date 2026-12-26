@@ -952,6 +952,9 @@ class _DynamicBatchLoader(ABC):
             rows: Groups of samples chosen for each packed row.
         """
         packed_rows = []
+        if (isinstance(self._batch_pipeline, _TokenBatchPipeline)
+                and isinstance(self.batch_collate_fn, TextPackingCollator)):
+            rows = self.batch_collate_fn.order_for_window(rows)
         for selected_samples in rows:
             packed_rows.extend(self._batch_pipeline.finalize_selected_samples(selected_samples))
         logger.debug(

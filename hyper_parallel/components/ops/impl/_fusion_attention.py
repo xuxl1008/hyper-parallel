@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any, Optional
 
 import torch
@@ -77,7 +78,32 @@ def _causal_attention_mask(
 
 
 def _get_compressed_causal_mask(device: torch.device) -> torch.Tensor:
-    """Return the mask required by Ascend compressed causal sparse modes."""
+    """Reuse a read-only template per producer stream, outside tracing and graph capture."""
+    if torch.compiler.is_compiling() or torch.jit.is_tracing() or torch._guards.detect_fake_mode() is not None:
+        return _make_compressed_causal_mask(device)
+    stream = None
+    if device.type != "cpu":
+        runtime = torch.get_device_module(device)
+        if getattr(runtime, "is_current_stream_capturing", lambda: False)():
+            return _make_compressed_causal_mask(device)
+        if device.type == "npu" and hasattr(getattr(torch, "accelerator", None), "current_stream"):
+            # Avoid constructing a backend-specific Python Stream wrapper on every layer.
+            current = torch.accelerator.current_stream(device.index)
+            device, stream = current.device, current.stream_id
+        else:
+            stream = runtime.current_stream(device)
+    return _cached_compressed_causal_mask(device, stream)
+
+
+@lru_cache(maxsize=8)
+@torch.inference_mode(False)
+def _cached_compressed_causal_mask(device: torch.device, stream: Any) -> torch.Tensor:
+    """Retain at most eight 4 MiB templates, including ones first requested during inference."""
+    del stream
+    return _make_compressed_causal_mask(device)
+
+
+def _make_compressed_causal_mask(device: torch.device) -> torch.Tensor:
     return torch.ones(
         (_COMPRESSED_CAUSAL_MASK_SIZE, _COMPRESSED_CAUSAL_MASK_SIZE),
         dtype=torch.bool,

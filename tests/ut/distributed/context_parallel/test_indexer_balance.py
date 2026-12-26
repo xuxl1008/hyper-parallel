@@ -17,6 +17,7 @@
 from dataclasses import replace
 from itertools import accumulate, product
 import unittest
+from unittest import mock
 
 import torch
 
@@ -52,6 +53,43 @@ class TestIndexerBalance(unittest.TestCase):
         indexer_balance.indexer_task_plan.cache_clear()
         indexer_balance._initial_tasks.cache_clear()
         indexer_balance._device_rows.cache_clear()
+
+    def test_input_dispatch_groups_fields_before_wait(self):
+        """
+        Feature: Asynchronous worker input dispatch.
+        Description: Launch both ranks before consuming any handle with BF16 and FP32 tables.
+        Expectation: One transfer per dtype and exact fields in the worker's query order.
+        """
+        for table_dtype, count in ((torch.bfloat16, 1), (torch.float32, 2)):
+            with self.subTest(table_dtype=table_dtype), mock.patch.object(indexer_balance, "dist") as dist:
+                dist.get_world_size.return_value = 2
+                fields = (
+                    torch.arange(16, dtype=torch.bfloat16).reshape(1, 8, 2),
+                    torch.arange(8, dtype=torch.bfloat16).reshape(1, 8, 1),
+                    torch.arange(8, dtype=table_dtype).reshape(1, 8, 1) + 0.001,
+                    torch.arange(8, dtype=table_dtype).reshape(1, 8, 1) - 0.001,
+                )
+                exchanges = []
+                for rank in range(2):
+                    dist.get_rank.return_value = rank
+                    qr, weights, cos, sin = (x[:, 4 * rank:4 * (rank + 1)] for x in fields)
+                    exchange = indexer_balance.launch_indexer_inputs(qr, weights, (cos, sin), (8,), 2, "zigzag", None)
+                    exchanges.append(exchange)
+                calls = dist.all_to_all_single.call_args_list
+                self.assertEqual(len(calls), 2 * count)
+                dist.all_to_all_single.return_value.wait.assert_not_called()
+                for left, right in zip(calls[:count], calls[count:]):
+                    self.assertTrue(left.kwargs["async_op"] and right.kwargs["async_op"])
+                    left.args[0].copy_(right.args[1])
+                    right.args[0].copy_(left.args[1])
+                for exchange, rows in zip(exchanges, ([0, 1, 6, 7], [2, 3, 4, 5])):
+                    actual = exchange.wait()
+                    self.assertEqual(len(actual), len(fields))
+                    for restored, source in zip(actual, fields):
+                        torch.testing.assert_close(restored, source[:, rows], atol=0, rtol=0)
+                    with self.assertRaisesRegex(RuntimeError, "cannot be consumed twice"):
+                        exchange.wait()
+                self.assertEqual(dist.all_to_all_single.return_value.wait.call_count, 2 * count)
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0",
               card_mark="onecard", essential_mark="essential")

@@ -514,7 +514,7 @@ class CompressedSparseAttention2Module(nn.Module):
             self,
             hidden_states: torch.Tensor,
             query_residual: torch.Tensor,
-            latent: torch.Tensor | None,
+            latent: torch.Tensor | Callable[[], torch.Tensor] | None,
             position_embeddings: dict[str, tuple[torch.Tensor, torch.Tensor]],
             shared_state: "SharedCompressedAttentionState",
             document: CSA2DocumentInputs,

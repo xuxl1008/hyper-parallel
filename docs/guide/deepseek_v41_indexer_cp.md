@@ -108,7 +108,8 @@ SWA raw KV 固定使用 all-to-all-v halo，没有 AG 配置选项。Index K 默
 1. 从全局文档边界生成可缓存的任务及通信路由。每个 rank 独立得到同一任务分配，
    据原 owner 连续分片计算发送行、接收行、本地旁路行和 TopK 返回行。
 2. owner 由 hidden 生成低秩 `qr` 和 Indexer weights；以 `no_grad` 分发 qr、weights、原位置 cos/sin。
-   相同 dtype 的字段合并发送，不降低 RoPE 精度；属于本 rank 的行直接旁路。
+   按原 dtype 合包，本地行直接旁路。四个字段同为 BF16 时仅提交一次输入 A2AV。
+   qr 和 weights 为 BF16、cos 和 sin 为 FP32 时提交两次，两个位置表共用一次。
 3. Full 层由 compressor latent 投影 Index K 并发起 AG 或前缀 A2AV，再发起 main KV 通信及主 Q 投影。
    worker 收到 qr 后重新投影 Index Q，使用文档局部因果范围执行 LI；Reindex 复用已有 Index K。
 4. TopK ID 通过逆向路由返回原 owner，其间执行 owner 的可微 Index Q 投影。
@@ -142,7 +143,7 @@ Full 层先发起选择输入分发，再发起 Index K 通信、main KV 通信�
 main KV 若仍占用串行通信队列，会推迟 TopK 返回；不能根据小 CP 的重叠情况推断大 CP 下没有等待。
 TopK 返回期间执行的是 KL 必需的 owner 投影；额外的 worker 投影在 LI 前，不能覆盖同一批 TopK 返回。
 Reindex 复用共享 bank，不产生新的 Index K/main KV 通信。自然文档跨 rank 压缩另有块起点 RoPE 与投影值的边界交换。
-worker 投影保留原 owner 的 GEMM 行数，尾块仅在无梯度投影中 padding，padding 行不进入 LI。
+worker 与原 owner 的 Q 行数相同，直接按实际行数投影，不为尾块引入额外 token。
 重计算通过已有 checkpoint exclusion 缓存离散选择及其通信结果，避免重复消费异步 handle。
 
 main KV 前缀从本 rank 首个相关文档起点到本地 Q 分片末尾，只包含相关文档的因果前缀；
@@ -192,14 +193,13 @@ DataLoader 或 checkpoint 游标；Trainer CPU 预取将单独整理。
 ### 按压缩率筛选并调整 Indexer 计划
 
 在上述主机计划中可独立设置三个选项。默认都关闭，保留现有手动配置。
-下面沿用 `plan.config`，示例假设 CP 组在同一台机器上，且投影输入宽度为 1280。
+下例只演示在单台机器上微调和放置任务。使用提前分发无需设置额外参数。
 
 ```python
 from dataclasses import replace
 
 planned = prepare_cp_batch(document_lengths, replace(
     plan.config,
-    min_saved_pairs_per_query=6 * 1280,  # 示例预算，需按业务验证
     refine_indexer=True,
     indexer_node_ids=(0,) * cp_size,
 ))
@@ -223,6 +223,27 @@ decision = planned.for_ratio(2).decision
 在启用选项的 r1/r2 计划中，`decision` 记录原峰值、理想下界、初始及最终候选峰值、
 是否采用、交换次数和每个物理 rank 对应的逻辑 worker 编号。空置换表示原顺序。
 预筛拒绝时两项候选峰值为空。未使用新选项或仅执行 SWA 时 `decision` 为 `None`。
+
+筛选只衡量最忙 rank 的有效点积对数。分发、投影和回传花费的时间取决于通信与计算的重叠，
+不能用固定的投影倍数推断。上述主机选项不属于训练 YAML。
+
+### 自动提前分发与可选 worker 旋转
+
+提前分发自动生效，无需额外开关。若要使用可选旋转算子，请在同组各 rank 一致配置。
+下例中的 `attention` 是绑定 CP 的 CSA2 实现，
+`inplace_partial_rotary_mul` 为已安装、已在目标设备验证的原地旋转函数。
+
+```python
+if attention.is_index_source:
+    attention.indexer.set_worker_partial_rotary_mul(inplace_partial_rotary_mul)
+```
+
+- 实际使用 worker、同层生成两路 bank 且不需要压缩边界计划的 Full 层自动提前分发。
+  先提交全部输入包，再用本地压缩覆盖部分传输。Index K、主 KV 和 ID 的通信顺序保持不变。
+  需要压缩边界计划时保持原顺序，避免跨 rank 通信顺序不一致。未通过筛选时维持 owner 路径。
+- 旋转选项只处理无梯度的 worker 投影。支持单批 BF16、头维 128、尾部 64 维交错旋转、
+  FP32 的 32 维 cos/sin 常量。用独立缓冲区保护原投影，对其他输入和 QAT 继续使用原实现。
+  设置为 `None` 关闭。owner 和 Index K 的梯度路径不变。
 
 ## 适用组合
 

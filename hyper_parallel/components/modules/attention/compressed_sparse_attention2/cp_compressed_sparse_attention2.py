@@ -414,7 +414,6 @@ class CPCompressedSparseAttention2(_TPCompressedSparseAttention2):
                 and self.indexer._qk_policy is not None):  # pylint: disable=protected-access
             raise NotImplementedError("Index K prefix dispatch does not support quantized Index K caches")
         self.indexer_load_balance = indexer_load_balance
-        self.early_indexer_dispatch = False
         self.main_kv_comm = main_kv_comm
         self.index_k_comm = index_k_comm
         self.indexer_balance_block_size = indexer_balance_block_size
@@ -551,21 +550,9 @@ class CPCompressedSparseAttention2(_TPCompressedSparseAttention2):
             work.launch_main_bank = None
         work.query = self._expand_query(work.query_residual, work.cos, work.sin)
 
-    def enable_early_indexer_dispatch(self, enabled: bool = True) -> None:
-        """Overlap worker input transfer with local Full-layer KV compression.
-
-        Args:
-            enabled: Configure the schedule before training on every CP rank.
-                Disabled by default. A cross-rank compression boundary keeps
-                the original order regardless of this option.
-        """
-        if not isinstance(enabled, bool):
-            raise TypeError("enabled must be a bool")
-        self.early_indexer_dispatch = enabled
-
     def _can_defer_compression(self, plan: Any, batch: CPBatchPlan | None = None) -> bool:
         """Allow only a balanced Full layer with no boundary exchange to move compression."""
-        return (self.early_indexer_dispatch and self.is_index_source and self.is_kv_source
+        return (self.is_index_source and self.is_kv_source
                 and self.indexer_load_balance != "none" and plan is None
                 and (batch is None or batch.for_ratio(self.compress_ratio).worker_route is not None))
 

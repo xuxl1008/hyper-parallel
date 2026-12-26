@@ -26,12 +26,10 @@ from hyper_parallel.distributed.context_parallel.batch_plan import (
 
 
 def boundary_layout(name: str, width: int) -> tuple[int, ...]:
-    """Pack a variable-length tail, with the same raw Q total on eight ranks."""
-    # Determined using only worker peak counts for greedy, hybrid and zigzag.
-    units = {8192: (182, 194, 211, 223), 16384: (118, 123, 132, 136)}[width]
-    tail = units[int(name.removeprefix("band"))] * width // 64
-    whole, extra = divmod(8 * width - tail, width)
-    return (width,) * whole + ((extra,) if extra else ()) + (tail,)
+    """Shift just the last document boundary from rank-aligned to a two-rank document."""
+    shift = (0, 1, width // 2, width)[int(name.removeprefix("band"))]
+    tail = (width - shift, width + shift) if shift < width else (2 * width,)
+    return (width,) * 6 + tail
 
 
 def lengths(kind: str, width: int, size: int = 8) -> tuple[int, ...]:
@@ -41,7 +39,7 @@ def lengths(kind: str, width: int, size: int = 8) -> tuple[int, ...]:
     if kind.startswith("band"):
         return boundary_layout(kind, width)
     if kind.startswith("hold"):
-        # Fixed, disjoint from the calibration shapes. 128 units per sample.
+        # Additional fixed layouts with 128 units per sample.
         groups = [
             [24, 8, 32, 48, 16],
             [80, 16, 32],
@@ -83,18 +81,13 @@ def plans(docs: tuple[int, ...], rank: int, alg: str, prefix: bool) -> dict[str,
         "gate",
         "place",
         "refine",
-        "early",
+        "rawrot",
         "partial",
-        "both",
-        "gate5",
-        "gate5_place",
-        "gate55",
+        "gate_rot",
     ):
         mode = "none" if variant == "none" else alg
-        use_placement = variant in ("place", "refine", "early", "partial", "both", "gate5_place")
-        budget = None
-        if variant not in ("none", "force"):
-            budget = {"gate5": 6400, "gate5_place": 6400, "gate55": 7040}.get(variant, 7680)
+        use_placement = variant in ("place", "refine", "partial")
+        screen = variant not in ("none", "force", "rawrot")
         args = CPBatchPlanConfig(
             8,
             rank,
@@ -105,7 +98,7 @@ def plans(docs: tuple[int, ...], rank: int, alg: str, prefix: bool) -> dict[str,
             zigzag_min_length=16384 if mode == "hybrid" else None,
             index_k_comm=comm,
             main_kv_comm=comm,
-            min_saved_pairs_per_query=budget,
+            min_saved_pairs_per_query=0 if screen else None,
             refine_indexer=(variant == "refine" and mode != "zigzag"),
             indexer_node_ids=(0,) * 8 if use_placement else None,
         )
@@ -113,7 +106,7 @@ def plans(docs: tuple[int, ...], rank: int, alg: str, prefix: bool) -> dict[str,
     return specs
 
 
-def configure(module: Any, plan: CPBatchPlan, early: bool = False, partial: Callable | None = None) -> None:
+def configure(module: Any, plan: CPBatchPlan, partial: Callable | None = None) -> None:
     """Reuse the same weights while switching plans between synchronized rounds."""
     config = plan.config
     module.indexer_load_balance = module.indexer.balance_mode = config.mode
@@ -121,5 +114,4 @@ def configure(module: Any, plan: CPBatchPlan, early: bool = False, partial: Call
     module.indexer_zigzag_min_length = module.indexer.zigzag_min_length = config.zigzag_min_length
     module.main_kv_comm = config.main_kv_comm
     module.index_k_comm = module.indexer.index_k_comm = config.index_k_comm
-    module.enable_early_indexer_dispatch(early)
     module.indexer.set_worker_partial_rotary_mul(partial)

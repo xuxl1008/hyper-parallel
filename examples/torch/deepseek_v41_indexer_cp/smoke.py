@@ -61,7 +61,6 @@ def compare(docs: tuple[int, ...], alg: str, prefix: bool) -> Iterator[dict]:
             assert enabled == decision.enabled
         blank = SimpleNamespace(
             indexer=SimpleNamespace(set_worker_partial_rotary_mul=lambda kernel: None),
-            enable_early_indexer_dispatch=lambda flag: None,
         )
         configure(blank, spec[0])
         assert blank.indexer.balance_mode == spec[0].config.mode
@@ -80,8 +79,9 @@ def compare(docs: tuple[int, ...], alg: str, prefix: bool) -> Iterator[dict]:
                     max(max(sum(x.input_splits), sum(x.output_splits)) for x in routes),
                 )
             )
-        if tag in ("partial", "early", "both"):
-            assert all(d[tag] == d["place"] for d in variants)
+        reference = {"rawrot": "force", "gate_rot": "gate", "partial": "place"}.get(tag)
+        if reference is not None:
+            assert all(d[tag] == d[reference] for d in variants)
         yield {
             "alg": alg,
             "comm": "prefix" if prefix else "ag",
@@ -97,7 +97,7 @@ def compare(docs: tuple[int, ...], alg: str, prefix: bool) -> Iterator[dict]:
 
 
 def main() -> None:
-    """Write route counts and decisions near the example thresholds."""
+    """Verify decisions as the last document boundary moves across ranks."""
     out = Path(os.environ.get("HP_CP_RESULTS", "cp8_results"))
     out.mkdir(exist_ok=True, parents=True)
     checks()
@@ -128,7 +128,7 @@ def main() -> None:
             for alg in ("greedy", "hybrid", "zigzag"):
                 for prefix in (False, True):
                     cases = {s["variant"]: s for s in compare(docs, alg, prefix)}
-                    d = plans(docs, 0, alg, prefix)["gate5"].for_ratio(2).decision
+                    d = plans(docs, 0, alg, prefix)["gate"].for_ratio(2).decision
                     if d.final_peak is None:
                         d, _ = plan_indexer(
                             docs,
@@ -142,12 +142,10 @@ def main() -> None:
                             (),
                             prefix,
                         )
-                    ratio = (d.owner_peak - d.final_peak) / (w * 1280)
-                    assert all(
-                        cases[mode]["active"] == int(ratio > threshold)
-                        for mode, threshold in [("gate5", 5), ("gate55", 5.5), ("gate", 6)]
-                    )
-                    assert cases["gate5"]["active"] - cases["gate"]["active"] == int(band in (1, 2))
+                    assert cases["gate"]["active"] == int(d.final_peak < d.owner_peak)
+                    assert cases["place"]["active"] == cases["gate"]["active"]
+                    if not band:
+                        assert not cases["gate"]["active"]
                     bands.append(
                         {
                             "width": w,
@@ -155,11 +153,10 @@ def main() -> None:
                             "alg": alg,
                             "prefix": int(prefix),
                             "docs": docs,
-                            "R": ratio,
-                            "gate5": cases["gate5"]["active"],
-                            "gate55": cases["gate55"]["active"],
-                            "gate6": cases["gate"]["active"],
-                            "place5": cases["gate5_place"]["q"],
+                            "owner_peak": d.owner_peak,
+                            "candidate_peak": d.final_peak,
+                            "enabled": cases["gate"]["active"],
+                            "remote_q": cases["place"]["q"],
                         }
                     )
     with (out / "boundary.csv").open("w", newline="", encoding="utf-8") as f:
@@ -171,7 +168,7 @@ def main() -> None:
         w.writeheader()
         w.writerows(rows)
     print("CP8 tested", len(rows), "plans", len(rows) * 8, "rank plans")
-    print("Threshold checks", len(bands), "Output", out)
+    print("Document boundary checks", len(bands), "Output", out)
 
 
 if __name__ == "__main__":

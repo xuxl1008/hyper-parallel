@@ -63,40 +63,37 @@ def parse_args() -> argparse.Namespace:
         "--cases", default="8192:long,8192:mix,16384:long,16384:mix,8192:local,8192:pair,8192:tail"
     )
     parser.add_argument(
-        "--modes", help="Start with none. Add partial,both only with an installed ops-transformer"
+        "--modes", help="Start with none. Add rawrot,gate_rot,partial only with an installed ops-transformer"
     )
     parser.add_argument("--prefix", action="store_true", help="Use prefix A2Av for both banks")
     group = parser.add_mutually_exclusive_group()
     group.add_argument(
         "--diagnose", action="store_true", help="Forward only with fixed worker projection outputs"
     )
-    group.add_argument("--boundary", action="store_true", help="Sweep layouts near the example thresholds")
+    group.add_argument("--boundary", action="store_true", help="Move the last document boundary across CP ranks")
     group.add_argument(
         "--split-id", action="store_true", help="Compare a separate process group for TopK IDs"
     )
-    parser.add_argument("--early", action="store_true", help="Enable early dispatch for --diagnose")
     parser.add_argument("--warm", type=int, default=5)
     parser.add_argument("--reps", type=int, default=21)
     args = parser.parse_args()
-    if args.early and not args.diagnose:
-        parser.error("Use --early only with --diagnose")
     if args.modes and (args.split_id or args.diagnose or args.boundary):
         parser.error("The selected experiment has a fixed variant list")
     if not args.name.isidentifier() or args.warm < 0 or args.reps < 1:
         parser.error("Use an identifier for --name, --warm >= 0 and --reps >= 1")
     if args.split_id:
-        args.modes = "none,force,force_sid,place,place_sid,early,early_sid"
+        args.modes = "none,force,force_sid,place,place_sid"
     elif args.boundary:
-        args.modes = "none,force,gate5,gate55,gate,gate5_place,place"
+        args.modes = "none,force,gate,place"
         args.cases = ",".join(f"{w}:band{i}" for w in (8192, 16384) for i in range(4))
     elif args.diagnose:
         args.modes = "actual,skip_gemm,skip_rope,skip_both,copy_gemm,copy_rope"
     else:
         if args.modes is None:
             args.modes = (
-                "none,force,gate,place,early"
+                "none,force,gate,place"
                 if args.alg == "zigzag"
-                else "none,force,gate,place,refine,early"
+                else "none,force,gate,place,refine"
             )
         methods = args.modes.split(",")
         allowed = {
@@ -105,12 +102,9 @@ def parse_args() -> argparse.Namespace:
             "gate",
             "place",
             "refine",
-            "early",
+            "rawrot",
             "partial",
-            "both",
-            "gate5",
-            "gate55",
-            "gate5_place",
+            "gate_rot",
         }
         if args.alg == "zigzag":
             allowed.discard("refine")
@@ -150,7 +144,7 @@ def run_cases(
     dist.all_gather_object(pids, os.getpid())
     check_ownership(ctx, pids)
     ops.set_backends({"dsa_indexer": "cann", "dsa_indexer_kl": "cann", "deepseek_sparse_attention": "cann"})
-    op = kernel() if set(args.modes.split(",")) & {"both", "partial"} else None
+    op = kernel() if set(args.modes.split(",")) & {"rawrot", "gate_rot", "partial"} else None
     net = make_layer(ctx)
     raw = {"args": vars(args), "rank": ctx.rank, "cp": ctx.size, "pids": pids, "det": 0, "tests": []}
     for pair in args.cases.split(","):

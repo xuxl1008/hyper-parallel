@@ -30,14 +30,9 @@ EXTRA_PAIRS = (
     ("force", "gate"),
     ("gate", "place"),
     ("place", "refine"),
-    ("place", "early"),
+    ("force", "rawrot"),
+    ("gate", "gate_rot"),
     ("place", "partial"),
-    ("place", "both"),
-    ("early", "both"),
-    ("partial", "both"),
-    ("gate", "gate5"),
-    ("gate", "gate55"),
-    ("place", "gate5_place"),
 )
 
 

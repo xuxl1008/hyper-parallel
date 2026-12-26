@@ -274,7 +274,7 @@ def full(
         split = name.endswith("_sid")
         tag = name.removesuffix("_sid")
         plan = spec[tag]
-        configure(module, plan, tag in ("early", "both"), op if tag in ("partial", "both") else None)
+        configure(module, plan, op if tag in ("rawrot", "gate_rot", "partial") else None)
         batch[0].grad = None
         module.zero_grad(set_to_none=True)
         return plan
@@ -318,7 +318,7 @@ def ablate(
 ) -> dict:
     """Fixed task IDs. Keep stream dependencies. Never train or report memory on cached activations."""
     plan = spec["place"] if spec["place"].for_ratio(2).worker_route is not None else spec["force"]
-    configure(module, plan, args.early, None)
+    configure(module, plan)
     x, emb, positions, packed = inputs(ctx, module, docs, width, kind)
     project, rotate = module.indexer.q_b_proj.forward, module.indexer._apply_worker_rope
     cached = {}
@@ -392,7 +392,6 @@ def ablate(
             "kind": kind,
             "docs": docs,
             "data": data,
-            "early": args.early,
             "placement": (plan is spec["place"]),
             "ops": ops.used_backends(),
         }

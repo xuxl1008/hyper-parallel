@@ -28,9 +28,9 @@ GLOO_CP_SIZE=8 python "$ex/gloo.py"
 GLOO_CP_SIZE=8 SPLIT_ID=1 python "$ex/gloo.py"
 ```
 
-- [smoke.py](smoke.py) 按 3 种算法、2 种通信、每卡 8K / 16K、10 种文档布局、11 个配置检查 1,320 份计划。
-  每份检查 8 个 rank 的判定与 split。另有 48 组门槛边界。`cp8_routes.csv` 给出排除本卡复制后的远程 Q 行数及前缀 K 行数。
-  `boundary.csv` 中 R 等于峰值减少的有效 QK 对数除以每卡 Q 行数和 1280。这里没有设备计时。
+- [smoke.py](smoke.py) 按 3 种算法、2 种通信、每卡 8K / 16K、10 种文档布局、8 个配置检查 960 份计划。
+  每份检查 8 个 rank 的判定与 split。另有 48 组文档边界检查。`cp8_routes.csv` 给出排除本卡复制后的远程 Q 行数及前缀 K 行数。
+  `boundary.csv` 中记录连续分配和候选各自最忙 rank 的有效 QK 对数。这里没有设备计时。
 - [gloo.py](gloo.py) 在 Linux 本机回环上使用小尺寸 FP32 Full → Reindex → Reuse。
   每次跑 64 组，覆盖 r1 / r2、Index K 和 Main KV 分别选择 AllGather 或前缀 A2Av、奇数文档和均衡回退。
   普通前向和非重入重算都对照连续分片，逐项检查 TopK、输出、输入和参数梯度。`SPLIT_ID=1` 只改变 ID 返程组。
@@ -69,15 +69,15 @@ python "$ex/results.py" greedy
 
 | 对照 | 所隔离的改动 |
 |---|---|
-| `none → force → gate` | 连续 owner、强制均衡、按压缩率判定。检查短文上是否正确回退 |
+| `none → force → gate` | 连续 owner、强制均衡、只在最忙 rank 的有效 QK 对数严格减少时启用。没有减少时回退 |
 | `gate → place → refine` | 同一算法下增加整组重排，再允许等长交换。zigzag 不做交换 |
-| `place → early` | 在同一份路由下，先发 worker 输入再做本地 KV 压缩。保持 Index K、Main KV、TopK ID 的相对顺序 |
-| `--boundary` | 8 个临界布局。`gate5 / gate55 / gate` 的每行削峰要求为 6400 / 7040 / 7680 对。`gate5_place` 在 6400 上增加重排 |
-| `--split-id` | 比较 `force / place / early` 与相应的 `_sid`。只为 ID 回传建独立组，观察可能的排队影响 |
+| `force → rawrot`、`gate → gate_rot`、`place → partial` | 保持各自的路由不变，只尝试融合 worker 旋转 |
+| `--boundary` | 每卡 8K / 16K，将最后一条文档边界从卡间分界移开 0 行、1 行、半卡或整卡 |
+| `--split-id` | 比较 `force / place` 与相应的 `_sid`。只为 ID 回传建独立组，观察可能的排队影响 |
 
-门槛是实验参数。一次 worker Index Q GEMM 名义算量折合每行 1280 个 QK 点积。
-投影有机会与 Index K 通信并行，层末也可能由 Main KV 决定。只对实际削峰量设置一次总要求，不额外扣除完整投影成本。
-应在相同调度下结合多个文档布局比较，避免用单机上的单个样本设置默认值。
+这里的 `gate` 仅检验分配能否削减最忙 rank 的选点工作量。无需在 YAML 中填写额外预算。
+例如 8 张卡各放一篇等长文档，每卡原本就承担相同的有效 QK 对数，可以直接保留原分配。
+若削峰很少，额外投影和通信仍可能拉长执行时间。需要用 `none` 对照实际前反向耗时。
 
 ## 可选的 worker Partial RoPE
 
@@ -87,21 +87,20 @@ python "$ex/results.py" greedy
 
 ```bash
 export PYTHONPATH="$HP_ROPE_PYTHON:$PYTHONPATH"
-bash "$ex/run.sh" --name rope --modes none,force,place,early,partial,both
+bash "$ex/run.sh" --name rope --modes none,force,rawrot,gate,gate_rot,place,partial
 python "$ex/results.py" rope
 ```
 
-`partial` 只对无梯度的 worker Q 进行融合旋转，`both` 同时提前分发。保持 owner 投影和 Index K 的可微路径。
+无压缩边界计划且启用均衡的 Full 层自动先发 worker 输入，再做本地压缩。旋转融合只处理无梯度的 worker Q。保持 owner 投影和 Index K 的可微路径。
+示例的 BF16 查询、权重与 FP32 位置表按 dtype 分为两个输入包。两个位置表一起传输。
 输入副本与旋转表展开计入时间和显存。先检查汇总中的 `worker / early / partial`，确认预期路径实际执行。
 
 ## 诊断投影还有多少时间暴露
 
 ```bash
 cases=8192:long,8192:mix,16384:long,16384:mix
-bash "$ex/run.sh" --name lateprobe --diagnose --cases "$cases"
-bash "$ex/run.sh" --name earlyprobe --diagnose --early --cases "$cases"
-python "$ex/results.py" lateprobe
-python "$ex/results.py" earlyprobe
+bash "$ex/run.sh" --name workerprobe --diagnose --cases "$cases"
+python "$ex/results.py" workerprobe
 ```
 
 诊断仅运行训练模式前向，保持输入、权重、任务、通信和 owner 投影不变。

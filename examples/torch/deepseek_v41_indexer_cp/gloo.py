@@ -98,7 +98,6 @@ def make_layers(ctx: CPContext, r: int, mode: str, comm: str, main: str) -> torc
                     w.fill_(1.0)
                 else:
                     w.normal_(0, 0.11)
-        module.enable_early_indexer_dispatch(True)
         module.bind_parallel(ParallelBinding(MeshBinding(SimpleNamespace(tp_size=1)), ctx))
         layers.append(module.train())
     return layers
@@ -111,7 +110,6 @@ def check(
     mode: str,
     comm: str,
     main: str,
-    budget: int,
     id_group: dist.ProcessGroup | None = None,
 ) -> dict:
     """Check unmoved owners, exact IDs, all parameter gradients and checkpoint replay."""
@@ -138,7 +136,7 @@ def check(
         zigzag_min_length=12 if mode == "hybrid" else None,
         index_k_comm=comm,
         main_kv_comm=main,
-        min_saved_pairs_per_query=budget,
+        min_saved_pairs_per_query=0,
         refine_indexer=mode != "zigzag",
         indexer_node_ids=(0,) * ctx.size,
     )
@@ -227,22 +225,22 @@ def worker(rank: int, size: int, store: str) -> None:
             for r, comm, main in product(
                 (1, 2), ("all_gather", "all_to_all_v"), ("all_gather", "all_to_all_v")
             ):
-                for mode, docs, budget in [
-                    ("greedy", (4, 11, 7, 6, 1, 3), 0),
-                    ("greedy", (16, 16), 0),
-                    ("greedy", (8, 8, 8, 8), 0),
-                    ("zigzag", (32,), 2),
-                    ("hybrid", (21, 3, 8), 0),
-                    ("greedy", (32,), 100),
-                    ("greedy", (2, 2, 4, 11, 2, 5, 1, 5), 1),
-                    ("greedy", (1, 19, 58, 2), 10),
+                for mode, docs in [
+                    ("greedy", (4, 11, 7, 6, 1, 3)),
+                    ("greedy", (16, 16)),
+                    ("greedy", (8, 8, 8, 8)),
+                    ("zigzag", (32,)),
+                    ("hybrid", (21, 3, 8)),
+                    ("greedy", (32,)),
+                    ("greedy", (2, 2, 4, 11, 2, 5, 1, 5)),
+                    ("greedy", (1, 19, 58, 2)),
                 ]:
                     if size == 8:
                         # Keep eight local rows per rank for the standard 32-row CP4 inputs.
                         docs = tuple(d * 2 for d in docs) if len(docs) < 4 else docs * 2
                         if mode == "hybrid":
                             docs = (41, 15, 8)
-                    result = check(ctx, docs, r, mode, comm, main, budget, id_group)
+                    result = check(ctx, docs, r, mode, comm, main, id_group)
                     if rank == 0:
                         rows.append(result)
         if rank == 0:

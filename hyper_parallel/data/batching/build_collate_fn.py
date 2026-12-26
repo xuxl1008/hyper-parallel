@@ -203,6 +203,7 @@ class TextPackingCollator:
 
     # Native sampler balancing assigns one row per selected sample.
     independent_rows: bool = False
+    emit_token_valid_mask: bool = False
 
     def __post_init__(self) -> None:
         """Validate fixed padding before any samples are read."""
@@ -225,7 +226,7 @@ class TextPackingCollator:
         """Keep legacy single-row packing when the fixed group fits in one row."""
         row_limit = self.pad_to_length or self.max_seq_len
         if row_limit is not None and sum(len(sample["input_ids"]) for sample in model_samples) > row_limit:
-            return _collate_packed_samples(model_samples, self.alignment_size, self.pad_to_length, self.max_seq_len)
+            return self._collate_rows(model_samples)
         return self(model_samples)
 
     def __call__(self, model_samples: Sequence[Mapping[str, Any]]) -> Mapping[str, Any]:
@@ -249,10 +250,17 @@ class TextPackingCollator:
         if not self.independent_rows and not any("cu_seq_lens" in sample for sample in model_samples):
             model_samples = [SamplePacker().pack_selected_samples(model_samples)]
 
-        padded_batch = _collate_packed_samples(
-            model_samples, self.alignment_size, self.pad_to_length, self.max_seq_len,
-        )
-        return padded_batch
+        return self._collate_rows(model_samples)
+
+    def _collate_rows(self, rows: Sequence[Mapping[str, Any]]) -> Mapping[str, Any]:
+        """Mark only physical padding, including each independent row's alignment tail."""
+        if self.emit_token_valid_mask:
+            rows = [
+                row if "token_valid_mask" in row else
+                {**row, "token_valid_mask": torch.ones_like(row["input_ids"], dtype=torch.bool)}
+                for row in rows
+            ]
+        return _collate_packed_samples(rows, self.alignment_size, self.pad_to_length, self.max_seq_len)
 
 
 @dataclass
@@ -453,6 +461,7 @@ def build_online_text_collate_fn(
         mesh_context: Any | None = None,
         pad_to_length: bool = True,
         max_seq_len: int | None = None,
+        emit_token_valid_mask: bool = False,
 ) -> TextPackingCollator:
     """Build Online text collation shared by fixed N and dynamic K batching.
 
@@ -465,6 +474,7 @@ def build_online_text_collate_fn(
         pad_to_length: True pads every row to max_seq_len; False pads to the
             aligned maximum actual row length. Defaults to True.
         max_seq_len: Maximum packed row length supplied by the Trainer.
+        emit_token_valid_mask: Mark input tokens before padding, independently of CE labels.
 
     Returns:
         A collator producing one forward-backward batch.
@@ -475,6 +485,7 @@ def build_online_text_collate_fn(
     """
     alignment_size = _get_token_alignment_size(mesh_context)
     collate_fn = TextPackingCollator(alignment_size=alignment_size, max_seq_len=max_seq_len,
+                                    emit_token_valid_mask=emit_token_valid_mask,
                                     pad_to_length=_get_pad_length(pad_to_length, max_seq_len))
 
     return collate_fn

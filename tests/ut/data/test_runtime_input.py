@@ -22,6 +22,7 @@ from unittest.mock import patch
 
 import torch
 
+from hyper_parallel.data.batching.build_collate_fn import build_online_text_collate_fn
 from hyper_parallel.data.batching.get_batch import OmniParallelBatch, TextParallelBatch
 from hyper_parallel.data.batching.runtime_input import (
     AttentionRuntime,
@@ -170,6 +171,34 @@ class TestRuntimeInputAdapter(unittest.TestCase):
             batch_runtime._build_runtime_inputs(  # pylint: disable=protected-access
                 parallel_batch
             )
+
+    def test_valid_runs_depend_on_physical_padding_only(self):
+        """Preserve ignored prompts, zero-valued real tokens and distinct CP-local row tails."""
+        samples = [{"input_ids": torch.zeros(n, dtype=torch.long), "labels": torch.full((n,), -100)}
+                   for n in (7, 5)]
+        default = build_online_text_collate_fn(max_seq_len=8)
+        self.assertNotIn("token_valid_mask", default.collate_fixed_batch(samples))
+        collate = build_online_text_collate_fn(max_seq_len=8, emit_token_valid_mask=True)
+        batch = collate.collate_fixed_batch(samples)
+        self.assertEqual(batch["token_valid_mask"].sum(1).tolist(), [7, 5])
+        local = {key: value[:, 4:] if value.ndim == 2 else value for key, value in batch.items()}
+        runtime = PackedAttentionRuntime()
+        inputs = runtime.build(batch=local, parallel_context=self._parallel_context(),
+                               options={"attention_mode": "compressed"})
+        self.assertEqual(inputs["packed_valid_query_ranges"], ((0, 3), (4, 5)))
+        self.assertEqual(inputs["cu_seq_lens_q"], (0, 7, 8, 13, 16))
+        for mask in (torch.ones(2, 4), torch.ones(4, dtype=torch.bool)):
+            with self.assertRaisesRegex(ValueError, "token_valid_mask"):
+                runtime.build(batch=dict(local, token_valid_mask=mask), parallel_context=self._parallel_context(),
+                              options={"attention_mode": "compressed"})
+
+    def test_packed_validity_preserves_short_real_document(self):
+        """Keep a short real document even when the padding segment has exactly the same length."""
+        samples = [{"input_ids": torch.zeros(n, dtype=torch.long), "labels": torch.full((n,), -100)}
+                   for n in (6, 5)]
+        batch = build_online_text_collate_fn(max_seq_len=16, emit_token_valid_mask=True)(samples)
+        self.assertEqual(batch["cu_seq_lens"].tolist(), [0, 6, 11, 16])
+        self.assertEqual(batch["token_valid_mask"].tolist(), [[True] * 11 + [False] * 5])
 
     def test_packed_text_keeps_global_bounds_without_a_dense_mask(self):
         """Feature: Compressed Trainer inputs preserve B2/CP document coordinates.

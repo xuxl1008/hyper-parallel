@@ -68,11 +68,11 @@ def _exact_fill(ids, lengths, target):
     return ()
 
 
-def _pack(lengths, ids, width, lookahead, long_first=False):
+def _pack(lengths, ids, width, lookahead, long_first=False, *, start=0):
     if long_first:
         ids = sorted(ids, key=lambda i: -lengths[i] if lengths[i] > width else 0)
     remaining = dict.fromkeys(ids)
-    total = 0
+    total = start
     output = []
     while remaining:
         target = width - total % width

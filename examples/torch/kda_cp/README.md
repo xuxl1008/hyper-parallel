@@ -303,3 +303,56 @@ only when every edge disappears or when the last through rank disappears.
 The latter removes the need for a transition scan. Without that filter the
 planner can also shorten a longer chain or reduce the number of crossing edges.
 Measure the effect on the complete workload, including other attention layers.
+
+### Bounded placement before packing a CPU row
+
+Use `BlockTextPacker` to reorder the document references of a **single preselected bin**
+before concatenation. This opt-in example assumes a physical batch of one, Ulysses degree
+one, equal state shards and the same number of consecutive state ranks on each host.
+All CP ranks must consume the same global row and boundaries. Neither the DP assignment
+nor the membership of a packing bin changes.
+
+For a native batch sampler, use online metadata and set `config.metadata_mode=False`
+and `config.repack_sequences=False`. The latter leaves splitting and packing to the
+callbacks. The sampler and the loader keep their existing checkpoint contract.
+
+```python
+from examples.torch.kda_cp.block_packing import BlockTextPacker
+from hyper_parallel.data.distributed import CausalAttentionCostModel, SampleMetadata, build_distributed_dataloader
+from hyper_parallel.data.distributed.indexed_text import collate_indexed_text_sequences
+
+def document_metadata(sample):
+    return SampleMetadata(pack_tokens=sample["input_ids"].numel())
+
+
+packer = BlockTextPacker(ranks=16, ranks_per_host=8, pad_token_id=0, block_size=128)
+loader = build_distributed_dataloader(
+    dataset, mesh, config, batch_sampler=batch_sampler, metadata_fn=document_metadata,
+    split_fn=packer.split, pack_fn=packer.pack, collate_fn=collate_indexed_text_sequences,
+    cost_model=CausalAttentionCostModel(),
+)
+```
+
+Supply only one-dimensional CPU integer tensors `input_ids`, `labels` and `cu_seq_lens`.
+Use a dedicated PAD ID and pre-shift labels within each document, with the last target
+set to -100. The split callback strips an ignored suffix of that PAD ID. Ignored prompt
+labels remain part of the document. After the one-time pack, the callback splits the
+new padding suffix at every physical rank cut so that padding cannot extend a state chain.
+For example, an end at token 7 in a 16-token row on four ranks adds boundaries 8, 12 and 16.
+
+The planner considers the original and reversed search order inside disjoint blocks
+of at most `block_size` documents (1–256). It tries exact fills at rank and host cuts.
+Candidates must improve the block's placement score. The row's active edges, host
+crossings, maximum span, transit ranks, sparse pairs and estimated flat Direct RD
+traffic must stay within their original bounds. The two directions can have different
+cross-host traffic because a message carrying a complete prefix omits its matrix.
+The planner guards each direction separately, counting a square matrix as one state.
+It also bounds peak boundary fragments, per-rank fragment counts and 64-token tiles,
+including adjacent blocks and padding sharing a rank. These counts are estimates.
+Measure end-to-end performance for the actual routing policy and model.
+
+For a custom collator, `plan_block_order(lengths, tokens_per_rank=8192, ranks=16,
+ranks_per_host=8)` returns indices for the real documents only. Preserve the inverse
+permutation if the original order matters downstream. Keep the existing data path
+for streaming continuations, strict ordering, additional aligned fields or any sample
+whose supervision crosses a document boundary. Use the same packing settings on resume.

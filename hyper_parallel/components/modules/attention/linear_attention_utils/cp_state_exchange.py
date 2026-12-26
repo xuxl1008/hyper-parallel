@@ -345,7 +345,7 @@ class NativeStateExchange:
             states = packed[..., :128].reshape(self.batch_size, self.heads, 128, 128).contiguous()
             if transfer and source is not None:
                 matrices = packed[..., 128:].reshape(self.batch_size, self.heads, 128, 128).contiguous()
-        handles, payloads = [], []
+        handles, payloads, deferred = [], [], []
         for index, (begin, end) in enumerate(self.head_ranges):
             if transfer:
                 self._finish_receive(incoming[:, begin:end], pending)
@@ -356,12 +356,17 @@ class NativeStateExchange:
                     incoming[:, begin:end] if matrices is not None else None).contiguous()
                 payloads.append(outgoing)
                 handles.append(dist.isend(outgoing, dst=self.ranks[destination], group=self.group))
-            self._finish_receive(incoming[:, begin:end], pending)
+            if pending is not None:
+                # A reset's outgoing packets all start at zero. Waiting here
+                # would let the previous document delay the next head packet.
+                deferred.append((incoming[:, begin:end], pending))
             # Posting every receive first can serialize send_i behind recv_i+1
             # on the same communication stream, defeating packet relay.
             if source is not None and index + 1 < len(self.head_ranges):
                 next_begin, next_end = self.head_ranges[index + 1]
                 pending = self._post_receive(incoming[:, next_begin:next_end], source)
+        for target, reception in deferred:
+            self._finish_receive(target, reception)
         return incoming, NativeStateSends(handles) if handles else None, payloads
 
     def _grouped_exchange(self, packed, incoming, pending, forward):

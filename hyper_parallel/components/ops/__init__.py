@@ -16,6 +16,8 @@
 
 from . import catalog as _catalog
 from .factory import ops
+from .chunk_loss import CCEConfig, projection_cache
+from .impl.chunked_cross_entropy import chunked_cross_entropy
 from .impl.dsa.layout import DsaQueryLayout
 from .impl.attention import (
     vision_attention,
@@ -52,6 +54,9 @@ from .impl.situ import situ, situ_packed
 from .impl.swiglu import swiglu, swiglu_clamped
 
 __all__ = [
+    "chunked_cross_entropy",
+    "CCEConfig",
+    "projection_cache",
     "block_attention_residuals",
     "block_sparse_attention",
     "block_sparse_mla",
